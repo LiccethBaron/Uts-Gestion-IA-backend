@@ -1,4 +1,5 @@
 import { PrismaClient } from '@prisma/client';
+import bcrypt from 'bcryptjs';
 
 const prisma = new PrismaClient();
 
@@ -27,15 +28,16 @@ async function main() {
 
   const ADMIN_DEFAULT_ID = 'c56a4180-65aa-42ec-a945-5fd21dec0538';
   const adminEmail = 'admin@correo.uts.edu.co';
+  const adminPasswordHash = await bcrypt.hash('Admin123*', 12);
   const adminUser = await prisma.usuario.upsert({
     where: { email: adminEmail },
-    update: {},
+    update: { passwordHash: adminPasswordHash },
     create: {
       id: ADMIN_DEFAULT_ID,
       rolId: rolAdmin.id,
       nombreCompleto: 'Administrador General UTS',
       email: adminEmail,
-      passwordHash: 'Admin123*', 
+      passwordHash: adminPasswordHash, // bcrypt con factor de coste 12
       estadoActivo: true,
     },
   });
