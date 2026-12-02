@@ -1,56 +1,72 @@
-import crypto from 'crypto';
 import { type Request, type Response, type NextFunction } from 'express';
-import { prisma } from '../config/database.js';
-import { env } from '../config/env.js';
 import { AppError } from '../utils/appError.js';
-import { type LoginDTO, type CreateUserDTO } from '../dtos/auth.dto.js';
-import { type AuthUserPayload, type UserRole } from '../types/auth.types.js';
+import { type AuthService } from '../services/auth.service.js';
+import {
+  type LoginDTO,
+  type CreateUserDTO,
+  type ListUsersQueryDTO,
+  type UpdateUserDTO,
+  type UpdateUserParamsDTO,
+} from '../dtos/auth.dto.js';
 
 export class AuthController {
+  private readonly authService: AuthService;
+
+  constructor(authService: AuthService) {
+    this.authService = authService;
+  }
+
   /**
-   * Inicio de sesión de administradores (RF-11)
+   * CU05: Inicio de sesión de administradores
    */
   public login = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const { email, password } = req.body as LoginDTO;
+      const result = await this.authService.login(req.body as LoginDTO);
+      res.status(200).json({ success: true, data: result });
+    } catch (error) {
+      next(error);
+    }
+  };
 
-      const user = await prisma.usuario.findUnique({
-        where: { email },
-        include: { rol: true },
-      });
-
-      if (!user || !user.estadoActivo) {
-        throw new AppError('Credenciales incorrectas o cuenta inactiva', 401);
+  /**
+   * Perfil del usuario autenticado (validación de sesión activa)
+   */
+  public me = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      if (!req.user?.userId) {
+        throw new AppError('No autenticado', 401);
       }
+      const user = await this.authService.getAuthenticatedProfile(req.user.userId);
+      res.status(200).json({ success: true, data: user });
+    } catch (error) {
+      next(error);
+    }
+  };
 
-      // En producción: await bcrypt.compare(password, user.passwordHash)
-      if (password !== 'Admin123*') {
-        throw new AppError('Credenciales incorrectas', 401);
-      }
+  /**
+   * CU06: Catálogo de roles administrativos
+   */
+  public listRoles = async (_req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const roles = await this.authService.listRoles();
+      res.status(200).json({ success: true, data: roles });
+    } catch (error) {
+      next(error);
+    }
+  };
 
-      const payload: AuthUserPayload = {
-        userId: user.id,
-        email: user.email,
-        rol: user.rol.nombre as UserRole,
-      };
-      const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
-      const signature = crypto
-        .createHmac('sha256', env.JWT_SECRET)
-        .update(encodedPayload)
-        .digest('base64url');
-      const token = `${encodedPayload}.${signature}`;
-
+  /**
+   * CU06: Listado y filtrado de cuentas administrativas
+   */
+  public listUsers = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const result = await this.authService.listUsers(req.query as unknown as ListUsersQueryDTO);
       res.status(200).json({
         success: true,
-        data: {
-          token,
-          user: {
-            id: user.id,
-            nombreCompleto: user.nombreCompleto,
-            email: user.email,
-            rol: user.rol.nombre,
-          },
-        },
+        total: result.total,
+        count: result.count,
+        summary: result.summary,
+        data: result.data,
       });
     } catch (error) {
       next(error);
@@ -58,41 +74,43 @@ export class AuthController {
   };
 
   /**
-   * Registro de subadministradores por parte del Administrador principal (RF-11)
+   * CU06: Creación de cuentas administrativas por el Administrador principal
    */
   public createSubadmin = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const { nombreCompleto, email, password, rolId } = req.body as CreateUserDTO;
-
-      const existing = await prisma.usuario.findUnique({ where: { email } });
-      if (existing) {
-        throw new AppError('Ya existe un usuario con este correo electrónico', 409);
+      const actorUserId = req.user?.userId;
+      if (!actorUserId) {
+        throw new AppError('No autenticado', 401);
       }
-
-      const created = await prisma.usuario.create({
-        data: {
-          nombreCompleto,
-          email,
-          passwordHash: password, // En producción se hashea con Argon2id/bcrypt
-          rolId,
-        },
-        select: {
-          id: true,
-          nombreCompleto: true,
-          email: true,
-          rolId: true,
-          createdAt: true,
-        },
-      });
-
+      const created = await this.authService.createSubadmin(req.body as CreateUserDTO, actorUserId);
       res.status(201).json({
         success: true,
-        message: 'Subadministrador creado exitosamente',
+        message: 'Usuario creado exitosamente',
         data: created,
       });
     } catch (error) {
       next(error);
     }
   };
-}
 
+  /**
+   * CU06: Actualización de cuentas administrativas (baja lógica vía estadoActivo)
+   */
+  public updateUser = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const actorUserId = req.user?.userId;
+      if (!actorUserId) {
+        throw new AppError('No autenticado', 401);
+      }
+      const { id } = req.params as unknown as UpdateUserParamsDTO;
+      const updated = await this.authService.updateUser(id, req.body as UpdateUserDTO, actorUserId);
+      res.status(200).json({
+        success: true,
+        message: 'Usuario actualizado exitosamente',
+        data: updated,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+}

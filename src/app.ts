@@ -3,11 +3,14 @@ import { env } from './config/env.js';
 import { prisma } from './config/database.js';
 import { VectorRepository } from './repositories/vector.repository.js';
 import { DocumentRepository } from './repositories/document.repository.js';
+import { UserRepository } from './repositories/user.repository.js';
+import { AuditRepository } from './repositories/audit.repository.js';
 import { AIService } from './services/ai.service.js';
 import { SearchService } from './services/search.service.js';
 import { DropboxService } from './services/dropbox.service.js';
 import { ParserService } from './services/parser.service.js';
 import { SyncService } from './services/sync.service.js';
+import { AuthService } from './services/auth.service.js';
 
 import { SearchController } from './controllers/search.controller.js';
 import { DocumentController } from './controllers/document.controller.js';
@@ -19,7 +22,7 @@ import { corsMiddleware } from './middlewares/cors.middleware.js';
 import { helmetMiddleware } from './middlewares/helmet.middleware.js';
 import { validateRequest } from './middlewares/validator.middleware.js';
 import { errorHandler } from './middlewares/errorHandler.middleware.js';
-import { authenticateJWT } from './middlewares/auth.middleware.js';
+import { createAuthenticateJWT, createOptionalAuthenticateJWT } from './middlewares/auth.middleware.js';
 import { requireRole } from './middlewares/rbac.middleware.js';
 import { auditQuery } from './middlewares/audit.middleware.js';
 import { publicApiRateLimiter, authRateLimiter } from './middlewares/rateLimit.middleware.js';
@@ -27,7 +30,13 @@ import { validateDropboxWebhook } from './middlewares/dropboxWebhook.middleware.
 import { uploadDocumentFile } from './middlewares/upload.middleware.js';
 
 import { SearchQuerySchema } from './dtos/search.dto.js';
-import { LoginSchema, CreateUserSchema } from './dtos/auth.dto.js';
+import {
+  LoginSchema,
+  CreateUserSchema,
+  ListUsersQuerySchema,
+  UpdateUserParamsSchema,
+  UpdateUserSchema,
+} from './dtos/auth.dto.js';
 import {
   UpdateDocumentMetadataSchema,
   LinkDropboxFileSchema,
@@ -55,11 +64,16 @@ export const createApp = () => {
   const parserService = new ParserService();
   const searchService = new SearchService(vectorRepo, aiService);
   const syncService = new SyncService(prisma, dropboxService, parserService, aiService);
+  const userRepo = new UserRepository(prisma);
+  const auditRepo = new AuditRepository(prisma);
+  const authService = new AuthService(userRepo, auditRepo);
+  const authenticateJWT = createAuthenticateJWT(authService, userRepo);
+  const optionalAuthenticateJWT = createOptionalAuthenticateJWT(authService, userRepo);
 
   // 3. Controladores
   const searchController = new SearchController(searchService);
   const documentController = new DocumentController(dropboxService, documentRepo);
-  const authController = new AuthController();
+  const authController = new AuthController(authService);
   const adminController = new AdminController(syncService);
   const webhookController = new WebhookController(syncService);
 
@@ -74,6 +88,7 @@ export const createApp = () => {
     '/api/search',
     publicApiRateLimiter,
     validateRequest(SearchQuerySchema, 'query'),
+    optionalAuthenticateJWT,
     auditQuery('BUSQUEDA'),
     searchController.execute
   );
@@ -90,6 +105,7 @@ export const createApp = () => {
   app.get(
     '/api/documents/:id/download',
     publicApiRateLimiter,
+    optionalAuthenticateJWT,
     documentController.downloadDocument
   );
 
@@ -161,13 +177,43 @@ export const createApp = () => {
     authController.login
   );
 
-  // CU06: Gestionar / Crear cuentas de administradores
+  // Perfil / validación de sesión JWT activa
+  app.get('/api/auth/me', authenticateJWT, authController.me);
+
+  // CU06: Catálogo de roles administrativos
+  app.get(
+    '/api/admin/roles',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR'),
+    authController.listRoles
+  );
+
+  // CU06: Listar y filtrar cuentas administrativas
+  app.get(
+    '/api/admin/users',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR'),
+    validateRequest(ListUsersQuerySchema, 'query'),
+    authController.listUsers
+  );
+
+  // CU06: Crear cuenta de administrador o subadministrador
   app.post(
     '/api/admin/users',
     authenticateJWT,
     requireRole('ADMINISTRADOR'),
     validateRequest(CreateUserSchema, 'body'),
     authController.createSubadmin
+  );
+
+  // CU06: Actualizar datos, rol, contraseña o estado activo (baja lógica)
+  app.patch(
+    '/api/admin/users/:id',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR'),
+    validateRequest(UpdateUserParamsSchema, 'params'),
+    validateRequest(UpdateUserSchema, 'body'),
+    authController.updateUser
   );
 
   // CU07: Registrar / Modificar metadatos y reemplazar documento en Dropbox

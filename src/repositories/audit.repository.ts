@@ -1,12 +1,12 @@
-import { type PrismaClient } from '@prisma/client';
+import { type Prisma, type PrismaClient } from '@prisma/client';
 
 export interface CreateLogUserDTO {
   userId?: string | null;
   documentoId?: string | null;
-  accion: 'BUSQUEDA' | 'DESCARGA' | 'CRUD_DOC' | 'LOGIN';
-  entidad: 'DOCUMENTOS' | 'SESION' | 'METADATOS';
-  contenidoAnterior?: any;
-  contenidoNuevo?: any;
+  accion: 'BUSQUEDA' | 'DESCARGA' | 'CRUD_DOC' | 'CRUD_USER' | 'LOGIN';
+  entidad: 'DOCUMENTOS' | 'SESION' | 'METADATOS' | 'CARPETAS' | 'USUARIOS';
+  contenidoAnterior?: Prisma.InputJsonValue;
+  contenidoNuevo?: Prisma.InputJsonValue;
 }
 
 export class AuditRepository {
@@ -33,4 +33,3 @@ export class AuditRepository {
     return this.prisma.logUser.count();
   }
 }
-
