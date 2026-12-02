@@ -10,6 +10,8 @@ import {
   type LinkDropboxFileDTO,
   type CreateFolderDTO,
   type UpdateFolderDTO,
+  type ListDocumentsQueryDTO,
+  type DeleteDocumentQueryDTO,
 } from '../dtos/document.dto.js';
 import { type DocumentFormat } from '../types/search.types.js';
 
@@ -409,7 +411,75 @@ export class DocumentController {
   };
 
   /**
-   * CU03: Previsualizar metadatos y vigencia del documento
+   * PDG-45: Lista documentos administrativos con búsqueda, filtros (carpeta, tipo, formato, año)
+   * y paginación estándar compatible con la tabla del módulo admin.
+   */
+  public getDocuments = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const query = req.query as unknown as ListDocumentsQueryDTO;
+      const searchTerm = query.q ?? query.search;
+
+      let folderPathPrefix: string | undefined;
+      if (query.carpetaId && query.includeSubfolders) {
+        const folder = await this.documentRepository.findFolderById(query.carpetaId);
+        if (!folder) {
+          throw new AppError('Carpeta de filtro no encontrada', 404);
+        }
+        folderPathPrefix = folder.rutaCompleta;
+      }
+
+      const limit = query.limit;
+      const offset =
+        query.offset !== undefined ? query.offset : ((query.page ?? 1) - 1) * limit;
+      const page = query.page ?? Math.floor(offset / limit) + 1;
+
+      const { items, total } = await this.documentRepository.findAll({
+        search: searchTerm,
+        carpetaId: query.carpetaId,
+        folderPathPrefix,
+        tipo: query.tipo,
+        formato: query.formato,
+        anio: query.anio,
+        estadoExtraccion: query.estadoExtraccion,
+        skip: offset,
+        take: limit,
+        sortBy: query.sortBy,
+        sortOrder: query.sortOrder,
+      });
+
+      const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
+
+      res.status(200).json({
+        success: true,
+        total,
+        count: items.length,
+        pagination: {
+          page,
+          limit,
+          offset,
+          total,
+          totalPages,
+          hasNextPage: offset + items.length < total,
+          hasPrevPage: offset > 0,
+        },
+        filters: {
+          q: searchTerm ?? null,
+          carpetaId: query.carpetaId ?? null,
+          includeSubfolders: query.includeSubfolders,
+          tipo: query.tipo ?? null,
+          formato: query.formato ?? null,
+          anio: query.anio ?? null,
+          estadoExtraccion: query.estadoExtraccion ?? null,
+        },
+        data: items,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  /**
+   * CU03 / PDG-46: Previsualizar metadatos y vigencia del documento
    */
   public getPreview = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
@@ -423,6 +493,125 @@ export class DocumentController {
       res.status(200).json({
         success: true,
         data: doc,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  /**
+   * PDG-48: Elimina físicamente un documento en Dropbox (`files/delete_v2`)
+   * y en PostgreSQL (cascada sobre lectura/vectores) con salvaguardas anti-borrado accidental
+   * y auditoría inmutable en `logs_user`.
+   */
+  public deleteDocument = async (
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> => {
+    try {
+      const id = this.getParamId(req);
+      const userId = req.user?.userId;
+      if (!userId) throw new AppError('No autenticado', 401);
+
+      const query = req.query as unknown as DeleteDocumentQueryDTO;
+      const doc = await this.documentRepository.findById(id);
+      if (!doc) {
+        throw new AppError('Documento no encontrado', 404);
+      }
+
+      // Salvaguarda 1: Doble confirmación opcional si el cliente envía código o nombre exacto
+      if (
+        query.confirmCodigo &&
+        (doc.codigoDocumental ?? '').trim().toLowerCase() !==
+          query.confirmCodigo.trim().toLowerCase()
+      ) {
+        throw new AppError(
+          'El código documental de confirmación no coincide con el documento a eliminar',
+          400
+        );
+      }
+      if (
+        query.confirmNombre &&
+        doc.nombre.trim().toLowerCase() !== query.confirmNombre.trim().toLowerCase()
+      ) {
+        throw new AppError(
+          'El nombre de confirmación no coincide con el documento a eliminar',
+          400
+        );
+      }
+
+      // Salvaguarda 2: Validar que la ruta pertenezca estrictamente a DROPBOX_FOLDER_PATH
+      const rootPath = (
+        env.DROPBOX_FOLDER_PATH.startsWith('/')
+          ? env.DROPBOX_FOLDER_PATH
+          : `/${env.DROPBOX_FOLDER_PATH}`
+      )
+        .replace(/\/+$/, '')
+        .toLowerCase();
+
+      const rawDocPath = (doc.rutaCompleta ?? '').trim();
+      const normalizedDocPath = rawDocPath
+        ? (rawDocPath.startsWith('/') ? rawDocPath : `/${rawDocPath}`).replace(/\/+$/, '')
+        : '';
+
+      if (normalizedDocPath) {
+        if (
+          normalizedDocPath === '/' ||
+          normalizedDocPath.toLowerCase() === rootPath ||
+          normalizedDocPath.split('/').includes('..')
+        ) {
+          throw new AppError(
+            'Operación bloqueada: ruta inválida o protegida en Dropbox',
+            400
+          );
+        }
+        if (!normalizedDocPath.toLowerCase().startsWith(`${rootPath}/`)) {
+          throw new AppError(
+            'Operación bloqueada: el documento apunta fuera de la carpeta raíz institucional en Dropbox',
+            400
+          );
+        }
+
+        // Salvaguarda 3: Evitar borrar físicamente si otro registro apunta a la misma ruta
+        const sharedRefs = await this.documentRepository.countOtherDocumentsByRutaCompleta(
+          doc.rutaCompleta,
+          id
+        );
+        if (sharedRefs > 0) {
+          throw new AppError(
+            'Operación bloqueada: existe otro documento registrado en la misma ruta de Dropbox',
+            409
+          );
+        }
+      }
+
+      const dropboxTarget = doc.dropboxFileId?.trim() || normalizedDocPath;
+      if (!dropboxTarget) {
+        throw new AppError(
+          'El documento no tiene una ruta o identificador válido en Dropbox para eliminar',
+          400
+        );
+      }
+
+      await this.dropboxService.deleteFile(dropboxTarget);
+
+      const deleted = await this.documentRepository.deleteWithAudit(
+        id,
+        doc as unknown as Record<string, unknown>,
+        userId
+      );
+
+      res.status(200).json({
+        success: true,
+        message: 'Documento eliminado de Dropbox y de la base de datos correctamente',
+        data: {
+          id: deleted.id,
+          codigoDocumental: deleted.codigoDocumental,
+          nombre: deleted.nombre,
+          rutaCompleta: deleted.rutaCompleta,
+          dropboxDeleted: true,
+        },
       });
     } catch (error) {
       next(error);

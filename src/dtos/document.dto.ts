@@ -109,3 +109,79 @@ export const AuditLogQuerySchema = z.object({
 });
 
 export type AuditLogQueryDTO = z.infer<typeof AuditLogQuerySchema>;
+
+const optionalLowercaseFormatEnum = z.preprocess((value: unknown) => {
+  if (typeof value !== 'string') return value;
+  const normalized = value.trim().toLowerCase();
+  return normalized === '' ? undefined : normalized;
+}, z.enum(['pdf', 'docx', 'xlsx', 'doc', 'xls']).optional());
+
+const optionalBooleanFlag = z.preprocess((value: unknown) => {
+  if (value === undefined || value === null || value === '') return false;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'true' || normalized === '1') return true;
+    if (normalized === 'false' || normalized === '0') return false;
+  }
+  return value;
+}, z.boolean().default(false));
+
+/**
+ * Esquema para validar parámetro `:id` UUID en rutas de documentos
+ */
+export const DocumentIdParamSchema = z.object({
+  id: z.string().uuid('Identificador de documento inválido (debe ser UUID)'),
+});
+
+export type DocumentIdParamDTO = z.infer<typeof DocumentIdParamSchema>;
+
+/**
+ * Esquema para PDG-45: Listar documentos administrativos con búsqueda, filtros y paginación
+ */
+export const ListDocumentsQuerySchema = z.object({
+  q: optionalTrimmedString(1, 'El término de búsqueda no puede estar vacío'),
+  search: optionalTrimmedString(1, 'El término de búsqueda no puede estar vacío'),
+  carpetaId: z.preprocess(
+    emptyToUndefined,
+    z.string().uuid('ID de carpeta inválido').optional()
+  ),
+  includeSubfolders: optionalBooleanFlag,
+  tipo: optionalTrimmedString(1, 'El tipo documental no puede estar vacío'),
+  formato: optionalLowercaseFormatEnum,
+  anio: optionalYearSchema,
+  estadoExtraccion: z.preprocess(
+    emptyToUndefined,
+    z.enum(['RECONOCIDO', 'DESCONOCIDO', 'REINDEXAR']).optional()
+  ),
+  page: z.preprocess(emptyToUndefined, z.coerce.number().int().min(1).optional()),
+  limit: z.preprocess(emptyToUndefined, z.coerce.number().int().min(1).max(100).default(20)),
+  offset: z.preprocess(emptyToUndefined, z.coerce.number().int().min(0).optional()),
+  sortBy: z.preprocess(
+    emptyToUndefined,
+    z
+      .enum([
+        'createdAt',
+        'updatedAt',
+        'nombre',
+        'codigoDocumental',
+        'anio',
+        'fechaModificacionDropbox',
+      ])
+      .default('createdAt')
+  ),
+  sortOrder: z.preprocess(emptyToUndefined, z.enum(['asc', 'desc']).default('desc')),
+});
+
+export type ListDocumentsQueryDTO = z.infer<typeof ListDocumentsQuerySchema>;
+
+/**
+ * Esquema opcional de confirmación en query para PDG-48 (`DELETE /api/documents/:id`)
+ * Si el cliente envía `confirmCodigo` o `confirmNombre`, el servidor exige coincidencia exacta.
+ */
+export const DeleteDocumentQuerySchema = z.object({
+  confirmCodigo: optionalTrimmedString(1, 'El código de confirmación no puede estar vacío'),
+  confirmNombre: optionalTrimmedString(1, 'El nombre de confirmación no puede estar vacío'),
+});
+
+export type DeleteDocumentQueryDTO = z.infer<typeof DeleteDocumentQuerySchema>;

@@ -30,6 +30,26 @@ export interface UpdateDocumentPersistenceInput {
   fechaModificacionDropbox?: Date;
 }
 
+export interface ListDocumentsFilterInput {
+  search?: string;
+  carpetaId?: string;
+  folderPathPrefix?: string;
+  tipo?: string;
+  formato?: string;
+  anio?: number;
+  estadoExtraccion?: 'RECONOCIDO' | 'DESCONOCIDO' | 'REINDEXAR';
+  skip: number;
+  take: number;
+  sortBy:
+    | 'createdAt'
+    | 'updatedAt'
+    | 'nombre'
+    | 'codigoDocumental'
+    | 'anio'
+    | 'fechaModificacionDropbox';
+  sortOrder: 'asc' | 'desc';
+}
+
 const toJsonSnapshot = (value: unknown): Prisma.InputJsonValue =>
   JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
 
@@ -40,12 +60,130 @@ export class DocumentRepository {
     this.prisma = prisma;
   }
 
+  public async findAll(filters: ListDocumentsFilterInput) {
+    const andClauses: Prisma.DocumentoWhereInput[] = [];
+
+    if (filters.search) {
+      andClauses.push({
+        OR: [
+          { nombre: { contains: filters.search, mode: 'insensitive' } },
+          { codigoDocumental: { contains: filters.search, mode: 'insensitive' } },
+          { descripcion: { contains: filters.search, mode: 'insensitive' } },
+          { rutaCompleta: { contains: filters.search, mode: 'insensitive' } },
+          { tipo: { contains: filters.search, mode: 'insensitive' } },
+        ],
+      });
+    }
+
+    if (filters.carpetaId) {
+      if (filters.folderPathPrefix) {
+        const cleanPrefix = filters.folderPathPrefix.replace(/\/+$/, '');
+        andClauses.push({
+          OR: [
+            { carpetaId: filters.carpetaId },
+            {
+              rutaCompleta: {
+                startsWith: `${cleanPrefix}/`,
+                mode: 'insensitive',
+              },
+            },
+          ],
+        });
+      } else {
+        andClauses.push({ carpetaId: filters.carpetaId });
+      }
+    }
+
+    if (filters.tipo) {
+      andClauses.push({
+        tipo: {
+          contains: filters.tipo,
+          mode: 'insensitive',
+        },
+      });
+    }
+
+    if (filters.formato) {
+      andClauses.push({
+        formato: {
+          equals: filters.formato,
+          mode: 'insensitive',
+        },
+      });
+    }
+
+    if (filters.anio !== undefined) {
+      andClauses.push({ anio: filters.anio });
+    }
+
+    if (filters.estadoExtraccion) {
+      andClauses.push({
+        documentosLectura: {
+          some: {
+            estadoExtraccion: filters.estadoExtraccion,
+          },
+        },
+      });
+    }
+
+    const where: Prisma.DocumentoWhereInput = andClauses.length > 0 ? { AND: andClauses } : {};
+    const orderBy: Prisma.DocumentoOrderByWithRelationInput[] =
+      filters.sortBy === 'createdAt'
+        ? [{ createdAt: filters.sortOrder }]
+        : [{ [filters.sortBy]: filters.sortOrder }, { createdAt: 'desc' }];
+
+    const [items, total] = await Promise.all([
+      this.prisma.documento.findMany({
+        where,
+        include: {
+          carpeta: true,
+          documentosLectura: {
+            orderBy: { fechaCambio: 'desc' },
+          },
+          _count: {
+            select: {
+              documentosVector: true,
+            },
+          },
+        },
+        orderBy,
+        skip: filters.skip,
+        take: filters.take,
+      }),
+      this.prisma.documento.count({ where }),
+    ]);
+
+    return { items, total };
+  }
+
   public async findById(id: string) {
     return this.prisma.documento.findUnique({
       where: { id },
       include: {
         carpeta: true,
-        documentosLectura: true,
+        documentosLectura: {
+          orderBy: { fechaCambio: 'desc' },
+        },
+        _count: {
+          select: {
+            documentosVector: true,
+          },
+        },
+      },
+    });
+  }
+
+  public async countOtherDocumentsByRutaCompleta(
+    rutaCompleta: string,
+    excludeId: string
+  ): Promise<number> {
+    return this.prisma.documento.count({
+      where: {
+        id: { not: excludeId },
+        rutaCompleta: {
+          equals: rutaCompleta,
+          mode: 'insensitive',
+        },
       },
     });
   }
@@ -523,6 +661,50 @@ export class DocumentRepository {
         tipo: data.tipo,
         anio: data.anio,
       },
+    });
+  }
+
+  public async deleteWithAudit(
+    id: string,
+    previous: Record<string, unknown>,
+    userId: string
+  ) {
+    return this.prisma.$transaction(async (tx) => {
+      // 1. Registrar auditoría inmutable en logs_user antes del borrado;
+      //    al eliminar el documento, PostgreSQL aplica ON DELETE SET NULL en logs_user.documento_id.
+      await tx.logUser.create({
+        data: {
+          userId,
+          documentoId: id,
+          accion: 'CRUD_DOC',
+          entidad: 'DOCUMENTOS',
+          contenidoAnterior: toJsonSnapshot(previous),
+          contenidoNuevo: toJsonSnapshot({
+            eliminado: true,
+            dropboxDeleted: true,
+            documentoIdEliminado: id,
+            codigoDocumental:
+              typeof previous.codigoDocumental === 'string' ? previous.codigoDocumental : null,
+            nombre: typeof previous.nombre === 'string' ? previous.nombre : null,
+            rutaEliminada: typeof previous.rutaCompleta === 'string' ? previous.rutaCompleta : null,
+            dropboxFileId:
+              typeof previous.dropboxFileId === 'string' ? previous.dropboxFileId : null,
+          }),
+        },
+      });
+
+      // 2. Eliminar documento (cascada automática sobre documento_lectura y documento_vector,
+      //    conservando logs_user con documento_id = null).
+      return tx.documento.delete({
+        where: { id },
+        select: {
+          id: true,
+          codigoDocumental: true,
+          nombre: true,
+          rutaCompleta: true,
+          dropboxFileId: true,
+        },
+      });
     });
   }
 

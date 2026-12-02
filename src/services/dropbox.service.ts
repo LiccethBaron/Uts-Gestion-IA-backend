@@ -446,11 +446,40 @@ export class DropboxService {
 
   /**
    * Elimina físicamente un archivo de Dropbox mediante `files/delete_v2`.
+   * Incluye salvaguardas para bloquear borrados sobre la raíz o rutas fuera de `DROPBOX_FOLDER_PATH`.
    * Ignora de forma segura `not_found` (409) si el archivo ya había sido borrado.
    */
   public async deleteFile(dropboxFileIdOrPath: string): Promise<void> {
     if (!dropboxFileIdOrPath || !dropboxFileIdOrPath.trim()) {
       throw new AppError('Identificador o ruta de archivo en Dropbox requerido para eliminar', 400);
+    }
+
+    const target = dropboxFileIdOrPath.trim();
+    const isDropboxId = target.startsWith('id:');
+    const normalizedRoot = this.folderPath.replace(/\/+$/, '');
+    let deleteTarget = target;
+
+    if (!isDropboxId) {
+      const normalizedTarget = ensureLeadingSlash(target).replace(/\/+$/, '');
+      if (normalizedTarget === '' || normalizedTarget === '/') {
+        throw new AppError('No está permitido eliminar la raíz de Dropbox', 400);
+      }
+      if (normalizedTarget.split('/').includes('..')) {
+        throw new AppError('Ruta inválida para eliminación en Dropbox', 400);
+      }
+      if (normalizedTarget.toLowerCase() === normalizedRoot.toLowerCase()) {
+        throw new AppError(
+          'No está permitido eliminar la carpeta raíz institucional en Dropbox',
+          400
+        );
+      }
+      if (!normalizedTarget.toLowerCase().startsWith(`${normalizedRoot.toLowerCase()}/`)) {
+        throw new AppError(
+          `Operación bloqueada: la ruta "${normalizedTarget}" está fuera del repositorio institucional (${normalizedRoot})`,
+          400
+        );
+      }
+      deleteTarget = normalizedTarget;
     }
 
     const token = await this.getValidAccessToken();
@@ -464,14 +493,14 @@ export class DropboxService {
         Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ path: dropboxFileIdOrPath.trim() }),
+      body: JSON.stringify({ path: deleteTarget }),
     });
 
     if (!response.ok) {
       const errorText = await response.text();
       if (response.status === 409 && errorText.includes('not_found')) {
         console.warn(
-          `El archivo en Dropbox (${dropboxFileIdOrPath}) ya no existía al intentar eliminarlo.`
+          `El archivo en Dropbox (${deleteTarget}) ya no existía al intentar eliminarlo.`
         );
         return;
       }

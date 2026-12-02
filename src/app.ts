@@ -34,6 +34,9 @@ import {
   CreateFolderSchema,
   UpdateFolderSchema,
   AuditLogQuerySchema,
+  DocumentIdParamSchema,
+  ListDocumentsQuerySchema,
+  DeleteDocumentQuerySchema,
 } from './dtos/document.dto.js';
 
 export const createApp = () => {
@@ -75,10 +78,11 @@ export const createApp = () => {
     searchController.execute
   );
 
-  // CU03: Previsualizar detalle del documento, metadatos y vigencia
+  // CU03 / PDG-46: Previsualizar detalle del documento, metadatos y vigencia
   app.get(
     '/api/documents/preview/:id',
     publicApiRateLimiter,
+    validateRequest(DocumentIdParamSchema, 'params'),
     documentController.getPreview
   );
 
@@ -176,6 +180,15 @@ export const createApp = () => {
     documentController.updateMetadata
   );
 
+  // PDG-45: Listar documentos administrativos con búsqueda, filtros y paginación
+  app.get(
+    '/api/documents',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
+    validateRequest(ListDocumentsQuerySchema, 'query'),
+    documentController.getDocuments
+  );
+
   // CU08: Crear / asociar / vincular archivo en Dropbox con sus metadatos
   app.post(
     '/api/documents/link-dropbox',
@@ -193,6 +206,16 @@ export const createApp = () => {
     uploadDocumentFile,
     validateRequest(LinkDropboxFileSchema, 'body'),
     documentController.linkDropboxFile
+  );
+
+  // PDG-48: Eliminar documento físicamente en Dropbox y en PostgreSQL con auditoría
+  app.delete(
+    '/api/documents/:id',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
+    validateRequest(DocumentIdParamSchema, 'params'),
+    validateRequest(DeleteDocumentQuerySchema, 'query'),
+    documentController.deleteDocument
   );
 
   // CU09: Consultar historial de auditoría y cambios (LOGS_USER)
