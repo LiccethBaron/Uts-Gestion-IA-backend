@@ -1,0 +1,84 @@
+name: CI - Validación y Compilación Backend
+
+on:
+  push:
+    branches:
+      - main
+      - development-test
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate-and-build:
+    name: Validar y Compilar (Node 22)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgresql://uts_ci:uts_ci@localhost:5432/uts_documental?schema=public
+      JWT_SECRET: ci_validation_jwt_secret_minimum_32_characters_uts_2026
+      JWT_EXPIRES_IN: 8h
+      CRON_SECRET: ci_validation_cron_secret_uts_2026
+
+    steps:
+      - name: Clonar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Configurar Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Obtener ruta del store de pnpm
+        shell: bash
+        run: echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
+
+      - name: Cachear dependencias de pnpm
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('pnpm-lock.yaml', 'package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+
+      - name: Instalar dependencias
+        shell: bash
+        run: |
+          if [ -f pnpm-lock.yaml ]; then
+            pnpm install --frozen-lockfile
+          else
+            pnpm install --no-frozen-lockfile
+          fi
+
+      - name: Validar esquema Prisma y generar cliente
+        run: |
+          pnpm exec prisma validate
+          pnpm run prisma:generate
+
+      - name: Verificar tipado estático TypeScript
+        run: pnpm exec tsc --noEmit
+
+      - name: Compilar bundle de producción
+        shell: bash
+        run: |
+          pnpm run build
+          test -f dist/server.js
+
+      - name: Validar inicialización de la aplicación Express
+        run: pnpm exec tsx -e "import { createApp } from './src/app.ts'; const app = createApp(); if (!app) process.exit(1); console.log('Express app initialized successfully');"

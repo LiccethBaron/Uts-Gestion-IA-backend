@@ -26,5 +26,3 @@ GEMINI.md
 *.sln
 *.sw?
 .agents
-pnpm-lock.yaml
-pnpm-workspace.yaml
