@@ -28,10 +28,20 @@ const EnvSchema = z
     DROPBOX_REFRESH_TOKEN: z.string().optional(),
     DROPBOX_ACCESS_TOKEN: z.string().optional(),
     DROPBOX_FOLDER_PATH: z.string().default('/BASE_DOCUMENTAL'),
-    GEMINI_API_KEY: z.string().optional(),
-    EMBEDDING_MODEL: z.string().default('text-embedding-004'),
-    EMBEDDING_DIMENSION: z.coerce.number().default(768),
-    SIMILARITY_THRESHOLD: z.coerce.number().default(0.60),
+    GEMINI_API_KEY: z
+      .string()
+      .optional()
+      .transform((val) => {
+        const trimmed = val?.trim();
+        return trimmed && trimmed.length > 0 ? trimmed : undefined;
+      }),
+    EMBEDDING_MODEL: z
+      .string()
+      .default('gemini-embedding-001')
+      .transform((val) => val.trim().replace(/^models\//, '') || 'gemini-embedding-001')
+      .pipe(z.enum(['gemini-embedding-001', 'text-embedding-004'])),
+    EMBEDDING_DIMENSION: z.coerce.number().int().positive().default(768),
+    SIMILARITY_THRESHOLD: z.coerce.number().min(0).max(1).default(0.65),
   })
   .superRefine((val, ctx) => {
     if (

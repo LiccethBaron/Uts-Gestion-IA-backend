@@ -59,22 +59,29 @@ export const createApp = () => {
   // 2. Inyección de Dependencias
   const vectorRepo = new VectorRepository(prisma);
   const documentRepo = new DocumentRepository(prisma);
+  const userRepo = new UserRepository(prisma);
+  const auditRepo = new AuditRepository(prisma);
   const aiService = new AIService();
   const dropboxService = new DropboxService();
   const parserService = new ParserService();
   const searchService = new SearchService(vectorRepo, aiService);
-  const syncService = new SyncService(prisma, dropboxService, parserService, aiService);
-  const userRepo = new UserRepository(prisma);
-  const auditRepo = new AuditRepository(prisma);
+  const syncService = new SyncService(
+    prisma,
+    dropboxService,
+    parserService,
+    aiService,
+    documentRepo,
+    auditRepo
+  );
   const authService = new AuthService(userRepo, auditRepo);
   const authenticateJWT = createAuthenticateJWT(authService, userRepo);
   const optionalAuthenticateJWT = createOptionalAuthenticateJWT(authService, userRepo);
 
   // 3. Controladores
   const searchController = new SearchController(searchService);
-  const documentController = new DocumentController(dropboxService, documentRepo);
+  const documentController = new DocumentController(dropboxService, documentRepo, syncService);
   const authController = new AuthController(authService);
-  const adminController = new AdminController(syncService);
+  const adminController = new AdminController(syncService, vectorRepo, aiService);
   const webhookController = new WebhookController(syncService);
 
   // 4. Verificación de Salud
@@ -254,6 +261,15 @@ export const createApp = () => {
     documentController.linkDropboxFile
   );
 
+  // PDG-51: Reindexación y vectorización bajo demanda
+  app.post(
+    '/api/documents/:id/reindex',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
+    validateRequest(DocumentIdParamSchema, 'params'),
+    documentController.reindexDocument
+  );
+
   // PDG-48: Eliminar documento físicamente en Dropbox y en PostgreSQL con auditoría
   app.delete(
     '/api/documents/:id',
@@ -279,6 +295,14 @@ export const createApp = () => {
     authenticateJWT,
     requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
     adminController.getMetrics
+  );
+
+  // Diagnóstico de conectividad IA y almacén vectorial pgvector/HNSW
+  app.get(
+    '/api/admin/ai-health',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
+    adminController.getAIHealth
   );
 
   // Disparo manual de sincronización

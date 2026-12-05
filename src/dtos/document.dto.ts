@@ -102,8 +102,12 @@ export type UpdateFolderDTO = z.infer<typeof UpdateFolderSchema>;
  * Esquema para CU09: Consultar historial de auditoría y cambios
  */
 export const AuditLogQuerySchema = z.object({
-  accion: z.enum(['BUSQUEDA', 'DESCARGA', 'CRUD_DOC', 'CRUD_USER', 'LOGIN']).optional(),
-  entidad: z.enum(['DOCUMENTOS', 'SESION', 'METADATOS', 'CARPETAS', 'USUARIOS']).optional(),
+  accion: z
+    .enum(['BUSQUEDA', 'DESCARGA', 'CRUD_DOC', 'CRUD_USER', 'LOGIN', 'REINDEXAR'])
+    .optional(),
+  entidad: z
+    .enum(['DOCUMENTOS', 'DOCUMENTO', 'SESION', 'METADATOS', 'CARPETAS', 'USUARIOS'])
+    .optional(),
   limit: z.coerce.number().int().min(1).max(100).default(20),
   offset: z.coerce.number().int().min(0).default(0),
 });
@@ -152,7 +156,7 @@ export const ListDocumentsQuerySchema = z.object({
   anio: optionalYearSchema,
   estadoExtraccion: z.preprocess(
     emptyToUndefined,
-    z.enum(['RECONOCIDO', 'DESCONOCIDO', 'REINDEXAR']).optional()
+    z.enum(['RECONOCIDO', 'VECTORIZADO', 'DESCONOCIDO', 'REINDEXAR']).optional()
   ),
   page: z.preprocess(emptyToUndefined, z.coerce.number().int().min(1).optional()),
   limit: z.preprocess(emptyToUndefined, z.coerce.number().int().min(1).max(100).default(20)),

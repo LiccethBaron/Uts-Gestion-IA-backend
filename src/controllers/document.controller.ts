@@ -5,6 +5,7 @@ import { env } from '../config/env.js';
 import { AppError } from '../utils/appError.js';
 import { type DropboxService } from '../services/dropbox.service.js';
 import { type DocumentRepository } from '../repositories/document.repository.js';
+import { type IndexDocumentResult, type SyncService } from '../services/sync.service.js';
 import {
   type UpdateDocumentMetadataDTO,
   type LinkDropboxFileDTO,
@@ -34,11 +35,17 @@ export class DocumentController {
   private static readonly FOLDERS_SYNC_TTL_MS = 3 * 60 * 1000; // 3 minutos
   private readonly dropboxService: DropboxService;
   private readonly documentRepository: DocumentRepository;
+  private readonly syncService: SyncService;
   private lastFoldersSyncAt = 0;
 
-  constructor(dropboxService: DropboxService, documentRepository: DocumentRepository) {
+  constructor(
+    dropboxService: DropboxService,
+    documentRepository: DocumentRepository,
+    syncService: SyncService
+  ) {
     this.dropboxService = dropboxService;
     this.documentRepository = documentRepository;
+    this.syncService = syncService;
   }
 
   private getParamId(req: Request): string {
@@ -777,10 +784,32 @@ export class DocumentController {
         fileUpdated
       );
 
+      let indexacion: IndexDocumentResult | undefined;
+      if (fileUpdated) {
+        try {
+          indexacion = await this.syncService.indexDocument(updated.id, {
+            buffer: req.file?.buffer,
+            userId,
+            recordAudit: true,
+            trigger: 'UPLOAD_REPLACE',
+          });
+        } catch (indexError: unknown) {
+          console.error(
+            'Error inesperado al indexar documento tras reemplazo de archivo:',
+            indexError
+          );
+        }
+      }
+
+      const finalDoc = fileUpdated
+        ? ((await this.documentRepository.findById(updated.id)) ?? updated)
+        : updated;
+
       res.status(200).json({
         success: true,
         message: 'Metadatos actualizados correctamente',
-        data: updated,
+        data: finalDoc,
+        ...(indexacion ? { indexacion } : {}),
       });
     } catch (error) {
       next(error);
@@ -875,10 +904,78 @@ export class DocumentController {
         userId
       );
 
+      // PDG-51: Disparar extracción y vectorización automática sin romper la respuesta ante DESCONOCIDO
+      let indexacion: IndexDocumentResult | undefined;
+      try {
+        indexacion = await this.syncService.indexDocument(newDoc.id, {
+          buffer: req.file?.buffer,
+          userId,
+          recordAudit: true,
+          trigger: 'UPLOAD_CREATE',
+        });
+      } catch (indexError: unknown) {
+        console.error('Error inesperado al indexar documento recién creado:', indexError);
+      }
+
+      const finalDoc = (await this.documentRepository.findById(newDoc.id)) ?? newDoc;
+
       res.status(201).json({
         success: true,
         message: 'Documento creado y vinculado en Dropbox exitosamente',
-        data: newDoc,
+        data: finalDoc,
+        ...(indexacion ? { indexacion } : {}),
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  /**
+   * PDG-51: Reindexación y vectorización bajo demanda de un documento registrado.
+   */
+  public reindexDocument = async (
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> => {
+    try {
+      const id = this.getParamId(req);
+      const userId = req.user?.userId;
+      if (!userId) throw new AppError('No autenticado', 401);
+
+      const result = await this.syncService.indexDocument(id, {
+        userId,
+        recordAudit: true,
+        trigger: 'REINDEX_MANUAL',
+      });
+
+      const responseMessage =
+        result.estadoExtraccion === 'VECTORIZADO'
+          ? `Documento vectorizado correctamente (${result.totalVectores} fragmentos).`
+          : 'El documento no pudo vectorizarse y quedó marcado como DESCONOCIDO.';
+
+      const responseData: {
+        documentoId: string;
+        estadoExtraccion: 'VECTORIZADO' | 'DESCONOCIDO';
+        totalVectores: number;
+        chunksGenerados: number;
+        modoEmbedding: 'live' | 'mock';
+        mensajeError?: string;
+      } = {
+        documentoId: result.documentoId,
+        estadoExtraccion: result.estadoExtraccion,
+        totalVectores: result.totalVectores,
+        chunksGenerados: result.chunksGenerados,
+        modoEmbedding: result.modoEmbedding,
+        ...(result.estadoExtraccion === 'DESCONOCIDO' && result.mensajeError
+          ? { mensajeError: result.mensajeError }
+          : {}),
+      };
+
+      res.status(200).json({
+        success: true,
+        message: responseMessage,
+        data: responseData,
       });
     } catch (error) {
       next(error);

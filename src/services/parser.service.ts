@@ -1,53 +1,400 @@
-import { AppError } from '../utils/appError.js';
+import {
+  FormatError,
+  InvalidPDFException,
+  PasswordException,
+  PDFParse,
+  VerbosityLevel,
+} from 'pdf-parse';
+import mammoth from 'mammoth';
+import WordExtractor from 'word-extractor';
+import * as XLSX from 'xlsx';
+
+export type ExtractionFailureReason =
+  | 'EMPTY_FILE'
+  | 'UNSUPPORTED_FORMAT'
+  | 'PASSWORD_PROTECTED'
+  | 'CORRUPT_FILE'
+  | 'SCANNED_OR_NO_TEXT'
+  | 'EXTRACTION_ERROR';
 
 export interface ExtractedDocumentData {
+  ok: boolean;
   text: string;
   metadata: Record<string, string>;
+  failureReason?: ExtractionFailureReason;
+  errorMessage?: string;
 }
 
+const MIN_USEFUL_NON_WHITESPACE_CHARS = 20;
+const MIN_USEFUL_ALPHANUMERIC_CHARS = 10;
+
+const ZIP_SIGNATURE = [0x50, 0x4b, 0x03, 0x04] as const;
+const OLE2_SIGNATURE = [0xd0, 0xcf, 0x11, 0xe0] as const;
+
+const hasMagicBytes = (buffer: Buffer, signature: readonly number[]): boolean => {
+  if (buffer.length < signature.length) return false;
+  return signature.every((byte, idx) => buffer[idx] === byte);
+};
+
+const looksLikeEncryptedOleContainer = (buffer: Buffer): boolean => {
+  if (!hasMagicBytes(buffer, OLE2_SIGNATURE)) return false;
+  const utf16Marker = Buffer.from('EncryptedPackage', 'utf16le');
+  const asciiMarker = Buffer.from('EncryptedPackage', 'ascii');
+  return buffer.includes(utf16Marker) || buffer.includes(asciiMarker);
+};
+
+const formatCellValue = (cell: unknown): string => {
+  if (cell === null || cell === undefined) return '';
+  if (cell instanceof Date) {
+    return Number.isNaN(cell.getTime()) ? '' : cell.toISOString().slice(0, 10);
+  }
+  if (typeof cell === 'string') return cell.trim();
+  if (typeof cell === 'number' || typeof cell === 'boolean') return String(cell);
+  return '';
+};
+
+const extractErrorMessage = (error: unknown): string => {
+  if (error instanceof Error && error.message) {
+    return error.message;
+  }
+  return typeof error === 'string' ? error : 'Error desconocido durante la lectura del archivo';
+};
+
+const classifyExtractionError = (
+  error: unknown,
+  format: string,
+  buffer: Buffer
+): { reason: ExtractionFailureReason; message: string } => {
+  const rawMessage = extractErrorMessage(error);
+  const lower = rawMessage.toLowerCase();
+
+  if (
+    error instanceof PasswordException ||
+    looksLikeEncryptedOleContainer(buffer) ||
+    lower.includes('password') ||
+    lower.includes('encrypted') ||
+    lower.includes('protected') ||
+    lower.includes('cifrad')
+  ) {
+    return {
+      reason: 'PASSWORD_PROTECTED',
+      message: `El archivo .${format} está protegido con contraseña o cifrado y no puede extraerse automáticamente.`,
+    };
+  }
+
+  if (
+    error instanceof InvalidPDFException ||
+    error instanceof FormatError ||
+    lower.includes('invalid pdf') ||
+    lower.includes('corrupt') ||
+    lower.includes('central directory') ||
+    lower.includes('zip') ||
+    lower.includes('ole') ||
+    lower.includes('unable to read') ||
+    lower.includes('unsupported file') ||
+    lower.includes('bad compressed size') ||
+    lower.includes('unexpected end')
+  ) {
+    return {
+      reason: 'CORRUPT_FILE',
+      message: `El archivo .${format} está corrupto, incompleto o no corresponde a un documento válido (${rawMessage}).`,
+    };
+  }
+
+  return {
+    reason: 'EXTRACTION_ERROR',
+    message: `No fue posible extraer texto del archivo .${format}: ${rawMessage}`,
+  };
+};
+
 export class ParserService {
+  private readonly wordExtractor: WordExtractor;
+
+  constructor() {
+    this.wordExtractor = new WordExtractor();
+  }
+
   /**
-   * Extrae texto plano a partir del buffer y la extensión del archivo (RF-06).
+   * Normaliza espacios, caracteres de control y saltos de línea excesivos.
+   */
+  public normalizeText(rawText: string): string {
+    if (!rawText) return '';
+
+    return rawText
+      .replace(/\u0000/g, ' ')
+      .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ')
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .map((line) => line.replace(/[ \t\f\v]+/g, ' ').trim())
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  /**
+   * Valida que el texto extraído alcance un umbral mínimo de contenido legible
+   * para detectar archivos vacíos o PDFs escaneados sin capa de texto (PDG-39).
+   */
+  private hasSufficientUsefulText(normalizedText: string): boolean {
+    const nonWhitespaceLength = normalizedText.replace(/\s+/g, '').length;
+    if (nonWhitespaceLength < MIN_USEFUL_NON_WHITESPACE_CHARS) {
+      return false;
+    }
+
+    const alphaNumericLength = normalizedText.replace(/[^\p{L}\p{N}]/gu, '').length;
+    return alphaNumericLength >= MIN_USEFUL_ALPHANUMERIC_CHARS;
+  }
+
+  /**
+   * Extrae texto plano real a partir del buffer y la extensión del archivo (PDG-38).
+   * Maneja de forma segura archivos corruptos, protegidos con contraseña, vacíos o escaneados
+   * sin lanzar excepciones no controladas (PDG-39).
    */
   public async extractText(buffer: Buffer, format: string): Promise<ExtractedDocumentData> {
-    const cleanFormat = format.toLowerCase().replace('.', '');
+    const cleanFormat = format.trim().toLowerCase().replace(/^\./, '');
 
-    switch (cleanFormat) {
-      case 'pdf':
-        return this.parsePdf(buffer);
-      case 'docx':
-      case 'doc':
-        return this.parseDocx(buffer);
-      case 'xlsx':
-      case 'xls':
-        return this.parseXlsx(buffer);
-      default:
-        throw new AppError(`Formato no soportado para extracción de texto: ${cleanFormat}`, 400);
+    if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+      return {
+        ok: false,
+        text: '',
+        metadata: {
+          parser: 'none',
+          format: cleanFormat || 'unknown',
+          length: '0',
+          bytes: '0',
+        },
+        failureReason: 'EMPTY_FILE',
+        errorMessage: 'El archivo está vacío (0 bytes) y no contiene texto extraíble.',
+      };
+    }
+
+    try {
+      let extracted: { text: string; metadata: Record<string, string> };
+
+      switch (cleanFormat) {
+        case 'pdf':
+          extracted = await this.parsePdf(buffer);
+          break;
+        case 'docx':
+          extracted = await this.parseDocx(buffer);
+          break;
+        case 'doc':
+          extracted = await this.parseDoc(buffer);
+          break;
+        case 'xlsx':
+        case 'xls':
+          extracted = this.parseSpreadsheet(buffer, cleanFormat);
+          break;
+        default:
+          return {
+            ok: false,
+            text: '',
+            metadata: {
+              parser: 'unsupported',
+              format: cleanFormat || 'unknown',
+              length: '0',
+              bytes: String(buffer.length),
+            },
+            failureReason: 'UNSUPPORTED_FORMAT',
+            errorMessage: `Formato no soportado para extracción de texto: ${cleanFormat || 'desconocido'}`,
+          };
+      }
+
+      const normalizedText = this.normalizeText(extracted.text);
+      const enrichedMetadata: Record<string, string> = {
+        ...extracted.metadata,
+        format: cleanFormat,
+        length: String(normalizedText.length),
+        bytes: String(buffer.length),
+      };
+
+      if (!this.hasSufficientUsefulText(normalizedText)) {
+        const scannedHint =
+          cleanFormat === 'pdf'
+            ? 'El documento PDF parece estar escaneado (solo imágenes) o no contiene suficiente capa de texto legible'
+            : `El archivo .${cleanFormat} no contiene suficiente texto legible`;
+
+        return {
+          ok: false,
+          text: '',
+          metadata: enrichedMetadata,
+          failureReason: 'SCANNED_OR_NO_TEXT',
+          errorMessage: `${scannedHint} (mínimo ${MIN_USEFUL_NON_WHITESPACE_CHARS} caracteres útiles).`,
+        };
+      }
+
+      return {
+        ok: true,
+        text: normalizedText,
+        metadata: enrichedMetadata,
+      };
+    } catch (error: unknown) {
+      const classified = classifyExtractionError(error, cleanFormat, buffer);
+      return {
+        ok: false,
+        text: '',
+        metadata: {
+          parser: `${cleanFormat}-extractor`,
+          format: cleanFormat,
+          length: '0',
+          bytes: String(buffer.length),
+        },
+        failureReason: classified.reason,
+        errorMessage: classified.message,
+      };
     }
   }
 
-  private async parsePdf(buffer: Buffer): Promise<ExtractedDocumentData> {
-    // En producción se usa pdf-parse / pdf2json
+  private async parsePdf(buffer: Buffer): Promise<{ text: string; metadata: Record<string, string> }> {
+    // Copia defensiva a Uint8Array para evitar transferir/mutar el Buffer original del llamador
+    const dataCopy = Uint8Array.from(buffer);
+    const parser = new PDFParse({
+      data: dataCopy,
+      verbosity: VerbosityLevel.ERRORS,
+    });
+
+    try {
+      const result = await parser.getText({
+        pageJoiner: '',
+      });
+
+      const pageCount = result.total > 0 ? result.total : result.pages.length;
+      const combinedText =
+        result.text && result.text.trim().length > 0
+          ? result.text
+          : result.pages.map((page) => page.text).join('\n\n');
+
+      return {
+        text: combinedText,
+        metadata: {
+          parser: 'pdf-parse',
+          pages: String(pageCount),
+        },
+      };
+    } finally {
+      await parser.destroy().catch(() => {
+        // Liberación segura de recursos internos de pdf.js
+      });
+    }
+  }
+
+  private async parseDocx(buffer: Buffer): Promise<{ text: string; metadata: Record<string, string> }> {
+    if (looksLikeEncryptedOleContainer(buffer)) {
+      throw new Error('Encrypted DOCX container (password protected)');
+    }
+
+    // Si un archivo .doc antiguo fue renombrado como .docx, usar word-extractor de respaldo
+    if (hasMagicBytes(buffer, OLE2_SIGNATURE)) {
+      return this.parseDoc(buffer);
+    }
+
+    const result = await mammoth.extractRawText({ buffer });
+    const warningsCount = result.messages.filter((msg) => msg.type === 'warning').length;
+
     return {
-      text: buffer.toString('utf-8'),
-      metadata: { parser: 'pdf-extractor', pages: '1' },
+      text: result.value,
+      metadata: {
+        parser: 'mammoth',
+        warnings: String(warningsCount),
+      },
     };
   }
 
-  private async parseDocx(buffer: Buffer): Promise<ExtractedDocumentData> {
-    // En producción se usa mammoth
+  private async parseDoc(buffer: Buffer): Promise<{ text: string; metadata: Record<string, string> }> {
+    if (looksLikeEncryptedOleContainer(buffer)) {
+      throw new Error('Encrypted DOC container (password protected)');
+    }
+
+    // Si un archivo .docx moderno fue renombrado como .doc, aprovechar mammoth
+    if (hasMagicBytes(buffer, ZIP_SIGNATURE)) {
+      return this.parseDocx(buffer);
+    }
+
+    const doc = await this.wordExtractor.extract(buffer);
+    const sections = [
+      doc.getHeaders({ includeFooters: false }),
+      doc.getBody(),
+      doc.getTextboxes(),
+      doc.getFootnotes(),
+      doc.getEndnotes(),
+      doc.getFooters(),
+    ]
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+
     return {
-      text: buffer.toString('utf-8'),
-      metadata: { parser: 'docx-extractor' },
+      text: sections.join('\n\n'),
+      metadata: {
+        parser: 'word-extractor',
+        sections: String(sections.length),
+      },
     };
   }
 
-  private async parseXlsx(buffer: Buffer): Promise<ExtractedDocumentData> {
-    // En producción se usa xlsx / exceljs
+  private parseSpreadsheet(
+    buffer: Buffer,
+    format: 'xlsx' | 'xls'
+  ): { text: string; metadata: Record<string, string> } {
+    if (looksLikeEncryptedOleContainer(buffer)) {
+      throw new Error('Encrypted spreadsheet container (password protected)');
+    }
+
+    const isZip = hasMagicBytes(buffer, ZIP_SIGNATURE);
+    const isOle2 = hasMagicBytes(buffer, OLE2_SIGNATURE);
+    const isLegacyBiff =
+      format === 'xls' &&
+      buffer.length >= 4 &&
+      buffer[0] === 0x09 &&
+      (buffer[1] === 0x00 || buffer[1] === 0x02 || buffer[1] === 0x04 || buffer[1] === 0x08);
+
+    if (!isZip && !isOle2 && !isLegacyBiff) {
+      throw new Error(`Invalid ${format.toUpperCase()} binary signature: corrupt or unsupported file`);
+    }
+
+    const workbook = XLSX.read(buffer, {
+      type: 'buffer',
+      cellDates: true,
+      cellFormula: false,
+      cellHTML: false,
+    });
+
+    const sheetSections: string[] = [];
+    let totalRows = 0;
+
+    for (const sheetName of workbook.SheetNames) {
+      const sheet = workbook.Sheets[sheetName];
+      if (!sheet) continue;
+
+      const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+        header: 1,
+        defval: '',
+        blankrows: false,
+      });
+
+      const formattedRows: string[] = [];
+      for (const row of rows) {
+        if (!Array.isArray(row)) continue;
+        const cells = row.map(formatCellValue).filter((value) => value.length > 0);
+        if (cells.length > 0) {
+          formattedRows.push(cells.join(' | '));
+        }
+      }
+
+      if (formattedRows.length > 0) {
+        totalRows += formattedRows.length;
+        sheetSections.push(`[Hoja: ${sheetName}]\n${formattedRows.join('\n')}`);
+      }
+    }
+
     return {
-      text: buffer.toString('utf-8'),
-      metadata: { parser: 'xlsx-extractor' },
+      text: sheetSections.join('\n\n'),
+      metadata: {
+        parser: 'xlsx',
+        sheets: String(workbook.SheetNames.length),
+        rows: String(totalRows),
+        sheetNames: workbook.SheetNames.join(', '),
+        spreadsheetFormat: format,
+      },
     };
   }
 }
-

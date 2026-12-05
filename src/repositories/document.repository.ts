@@ -1,6 +1,19 @@
 import { type Prisma, type PrismaClient } from '@prisma/client';
 import { type UpdateDocumentMetadataDTO } from '../dtos/document.dto.js';
 import { type DropboxFolderMetadata } from '../services/dropbox.service.js';
+import { type ExtractionStatus } from '../types/document.types.js';
+import { AppError } from '../utils/appError.js';
+
+export interface DocumentVectorPersistenceChunk {
+  numeroChunk: number;
+  fragmentoTexto: string;
+  embedding: number[];
+}
+
+export interface PersistDocumentIndexResult {
+  totalVectores: number;
+  estadoExtraccion: 'VECTORIZADO' | 'DESCONOCIDO';
+}
 
 export interface CreateDocumentPersistenceInput {
   carpetaId: string;
@@ -37,7 +50,7 @@ export interface ListDocumentsFilterInput {
   tipo?: string;
   formato?: string;
   anio?: number;
-  estadoExtraccion?: 'RECONOCIDO' | 'DESCONOCIDO' | 'REINDEXAR';
+  estadoExtraccion?: ExtractionStatus;
   skip: number;
   take: number;
   sortBy:
@@ -52,6 +65,54 @@ export interface ListDocumentsFilterInput {
 
 const toJsonSnapshot = (value: unknown): Prisma.InputJsonValue =>
   JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
+
+const formatPgVectorLiteral = (embedding: number[], expectedDimension: number): string => {
+  if (!Array.isArray(embedding) || embedding.length !== expectedDimension) {
+    throw new AppError(
+      `Dimensión de embedding inválida: se esperaban ${expectedDimension} componentes`,
+      400
+    );
+  }
+
+  for (const value of embedding) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw new AppError('El vector de embedding contiene valores no finitos o inválidos', 400);
+    }
+  }
+
+  return `[${embedding.join(',')}]`;
+};
+
+const upsertReadingStatusTx = async (
+  tx: Prisma.TransactionClient,
+  documentoId: string,
+  estadoExtraccion: ExtractionStatus,
+  hashContenido: string
+): Promise<void> => {
+  const existingReading = await tx.documentoLectura.findFirst({
+    where: { documentoId },
+    select: { id: true },
+  });
+
+  if (existingReading) {
+    await tx.documentoLectura.updateMany({
+      where: { documentoId },
+      data: {
+        estadoExtraccion,
+        hashContenido,
+        fechaCambio: new Date(),
+      },
+    });
+  } else {
+    await tx.documentoLectura.create({
+      data: {
+        documentoId,
+        estadoExtraccion,
+        hashContenido,
+      },
+    });
+  }
+};
 
 export class DocumentRepository {
   private readonly prisma: PrismaClient;
@@ -705,6 +766,107 @@ export class DocumentRepository {
           dropboxFileId: true,
         },
       });
+    });
+  }
+
+  public async findByDropboxFileIdOrPath(dropboxFileId: string, rutaCompleta: string) {
+    return this.prisma.documento.findFirst({
+      where: {
+        OR: [
+          { dropboxFileId },
+          {
+            rutaCompleta: {
+              equals: rutaCompleta,
+              mode: 'insensitive',
+            },
+          },
+        ],
+      },
+      include: {
+        documentosLectura: {
+          orderBy: { fechaCambio: 'desc' },
+        },
+      },
+    });
+  }
+
+  /**
+   * PDG-22: Dentro de una transacción segura elimina los vectores previos del documento,
+   * inserta los nuevos fragmentos en `documento_vector` con cast `::vector`
+   * y registra el estado `'VECTORIZADO'` en `documento_lectura`.
+   */
+  public async persistDocumentVectorsWithReadingStatus(
+    documentoId: string,
+    hashContenido: string,
+    chunks: DocumentVectorPersistenceChunk[],
+    expectedDimension: number
+  ): Promise<PersistDocumentIndexResult> {
+    if (chunks.length === 0) {
+      return this.markDocumentExtractionUnknown(documentoId, hashContenido);
+    }
+
+    const preparedChunks = chunks.map((chunk) => {
+      if (!Number.isInteger(chunk.numeroChunk) || chunk.numeroChunk < 0) {
+        throw new AppError('numeroChunk debe ser un entero no negativo', 400);
+      }
+
+      return {
+        numeroChunk: chunk.numeroChunk,
+        fragmentoTexto: chunk.fragmentoTexto,
+        vectorLiteral: formatPgVectorLiteral(chunk.embedding, expectedDimension),
+      };
+    });
+
+    return this.prisma.$transaction(
+      async (tx) => {
+        await tx.documentoVector.deleteMany({
+          where: { documentoId },
+        });
+
+        let insertedCount = 0;
+        for (const item of preparedChunks) {
+          const affected = await tx.$executeRaw`
+            INSERT INTO documento_vector (documento_id, numero_chunk, fragmento_texto, embedding)
+            VALUES (
+              ${documentoId}::uuid,
+              ${item.numeroChunk},
+              ${item.fragmentoTexto},
+              ${item.vectorLiteral}::vector
+            );
+          `;
+          insertedCount += Number(affected);
+        }
+
+        await upsertReadingStatusTx(tx, documentoId, 'VECTORIZADO', hashContenido);
+
+        return {
+          totalVectores: insertedCount,
+          estadoExtraccion: 'VECTORIZADO',
+        };
+      },
+      { timeout: 60000 }
+    );
+  }
+
+  /**
+   * PDG-39 & PDG-22: Elimina vectores previos del documento (si existieran)
+   * y actualiza `documento_lectura` al estado `'DESCONOCIDO'` dentro de una transacción.
+   */
+  public async markDocumentExtractionUnknown(
+    documentoId: string,
+    hashContenido: string
+  ): Promise<PersistDocumentIndexResult> {
+    return this.prisma.$transaction(async (tx) => {
+      await tx.documentoVector.deleteMany({
+        where: { documentoId },
+      });
+
+      await upsertReadingStatusTx(tx, documentoId, 'DESCONOCIDO', hashContenido);
+
+      return {
+        totalVectores: 0,
+        estadoExtraccion: 'DESCONOCIDO',
+      };
     });
   }
 

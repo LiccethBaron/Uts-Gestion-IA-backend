@@ -1,0 +1,40 @@
+{
+  "version": "1.0.0",
+  "description": "Golden Dataset institucional UTS para evaluar precisión Top-5 (>= 85%) y MRR (>= 0.70) según RNF-02 y Regla IA-05.",
+  "targets": {
+    "top5Accuracy": 0.85,
+    "mrr": 0.7
+  },
+  "cases": [
+    {
+      "id": "UTS-01",
+      "query": "plantilla para informe final de grado",
+      "expectedCodes": ["F-DC-125"]
+    },
+    {
+      "id": "UTS-02",
+      "query": "propuesta de trabajo de grado investigacion y monografia",
+      "expectedCodes": ["F-DC-124"]
+    },
+    {
+      "id": "UTS-03",
+      "query": "caracterizacion del proceso de admisiones y matriculas",
+      "expectedCodes": ["AMCD-123"]
+    },
+    {
+      "id": "UTS-04",
+      "query": "manual de planeacion estrategica uts",
+      "expectedCodes": ["F-CO-05"]
+    },
+    {
+      "id": "UTS-05",
+      "query": "F-CO-05",
+      "expectedCodes": ["F-CO-05"]
+    },
+    {
+      "id": "UTS-06",
+      "query": "F-DC-125",
+      "expectedCodes": ["F-DC-125"]
+    }
+  ]
+}
