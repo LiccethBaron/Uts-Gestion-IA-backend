@@ -17,7 +17,7 @@ export interface PersistDocumentIndexResult {
 
 export interface CreateDocumentPersistenceInput {
   carpetaId: string;
-  codigoDocumental: string;
+  codigoDocumental?: string | null;
   dropboxFileId: string;
   nombre: string;
   descripcion?: string;
@@ -31,7 +31,7 @@ export interface CreateDocumentPersistenceInput {
 
 export interface UpdateDocumentPersistenceInput {
   carpetaId?: string;
-  codigoDocumental?: string;
+  codigoDocumental?: string | null;
   nombre?: string;
   descripcion?: string;
   tipo?: string;
@@ -584,7 +584,7 @@ export class DocumentRepository {
       const newDoc = await tx.documento.create({
         data: {
           carpetaId: data.carpetaId,
-          codigoDocumental: data.codigoDocumental,
+          codigoDocumental: data.codigoDocumental ?? null,
           dropboxFileId: data.dropboxFileId,
           nombre: data.nombre,
           descripcion: data.descripcion,

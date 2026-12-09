@@ -1,40 +1,48 @@
-import { type RawDocumentVectorRow, type VectorRepository } from '../repositories/vector.repository.js';
+import {
+  type RawDocumentSearchRow,
+  type RepositorySearchPage,
+  type SearchFilterCriteria,
+  type VectorRepository,
+} from '../repositories/vector.repository.js';
 import { type AIService } from './ai.service.js';
 import { type SearchQueryDTO } from '../dtos/search.dto.js';
-import { type DocumentSearchResult } from '../types/search.types.js';
+import {
+  type AffinityLevel,
+  type DocumentFormat,
+  type DocumentSearchResult,
+  type SearchExecutionResult,
+  type SearchFolderBreadcrumb,
+  type SearchFolderItem,
+  type SearchMode,
+} from '../types/search.types.js';
 import { env } from '../config/env.js';
+import { PIISanitizer } from '../utils/piiSanitizer.js';
 
-const normalizeForMatch = (value: string | null | undefined): string =>
-  (value ?? '').trim().toLowerCase();
+const VALID_FORMATS: readonly DocumentFormat[] = ['pdf', 'docx', 'xlsx', 'doc', 'xls'];
 
-const getLexicalMatchPriority = (query: string, doc: RawDocumentVectorRow): number => {
-  const normalizedQuery = normalizeForMatch(query);
-  if (!normalizedQuery) return 0;
-
-  const normalizedCode = normalizeForMatch(doc.codigo);
-  const normalizedName = normalizeForMatch(doc.nombre);
-
-  if (normalizedCode === normalizedQuery || normalizedName === normalizedQuery) {
-    return 3;
-  }
-
-  if (
-    (normalizedCode.length > 0 && normalizedCode.startsWith(normalizedQuery)) ||
-    normalizedName.startsWith(normalizedQuery)
-  ) {
-    return 2;
-  }
-
-  if (normalizedCode.length > 0 && normalizedCode.includes(normalizedQuery)) {
-    return 1;
-  }
-
-  return 0;
+const normalizeFormat = (rawFormat: string): DocumentFormat => {
+  const normalized = rawFormat.trim().toLowerCase() as DocumentFormat;
+  return VALID_FORMATS.includes(normalized) ? normalized : 'pdf';
 };
 
-const clampScore = (rawScore: number): number => {
-  if (!Number.isFinite(rawScore)) return 0;
-  return Math.min(1, Math.max(0, rawScore));
+const toNumericScore = (value: number | string | null | undefined): number | null => {
+  if (value === null || value === undefined) return null;
+  const parsed = typeof value === 'number' ? value : parseFloat(String(value));
+  if (!Number.isFinite(parsed)) return null;
+  return parseFloat(Math.max(0, Math.min(1, parsed)).toFixed(4));
+};
+
+const resolveAffinityLevel = (score: number, threshold: number): AffinityLevel => {
+  if (score >= 0.85) return 'ALTA';
+  if (score >= threshold) return 'MEDIA';
+  return 'BAJA';
+};
+
+const toIsoString = (value: Date | string | null | undefined): string | undefined => {
+  if (!value) return undefined;
+  if (value instanceof Date) return value.toISOString();
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? String(value) : parsed.toISOString();
 };
 
 export class SearchService {
@@ -46,96 +54,243 @@ export class SearchService {
     this.aiService = aiService;
   }
 
-  public async searchDocuments(params: SearchQueryDTO): Promise<DocumentSearchResult[]> {
-    const { q } = params;
-    const modo = params.modo ?? 'semantico';
-    const minSimilarity = env.SIMILARITY_THRESHOLD;
+  /**
+   * Salvaguarda defensiva en capa de servicio: asegura que cada documento aparezca
+   * una sola vez conservando el fragmento con mayor `scoreSimilitud`.
+   */
+  private deduplicateByBestDocument(rows: RawDocumentSearchRow[]): RawDocumentSearchRow[] {
+    const byDocId = new Map<string, RawDocumentSearchRow>();
 
-    let rawResults: RawDocumentVectorRow[];
+    for (const row of rows) {
+      const currentScore = toNumericScore(row.scoreSimilitud) ?? 0;
+      const existing = byDocId.get(row.id);
+      if (!existing) {
+        byDocId.set(row.id, row);
+        continue;
+      }
 
-    if (modo === 'convencional') {
-      // Búsqueda léxica sobre codigo_documental, nombre y descripcion (sin consumir embeddings)
-      rawResults = await this.vectorRepo.searchConventionalDocuments(params, minSimilarity);
-    } else {
-      // 1. Obtener embedding de consulta asimétrico RETRIEVAL_QUERY con caché LRU (RF-02)
-      const queryVector = await this.aiService.generateEmbedding(q, {
-        taskType: 'RETRIEVAL_QUERY',
-      });
-
-      // 2. Consulta de similitud vectorial deduplicada por documento (DISTINCT ON) + umbral >= 65%
-      const vectorResults = await this.vectorRepo.searchSimilarDocuments(
-        queryVector,
-        params,
-        minSimilarity
-      );
-
-      // Refuerzo determinista de prioridad para coincidencias exactas o por prefijo en código/título
-      rawResults = [...vectorResults].sort((a, b) => {
-        const priorityDiff =
-          getLexicalMatchPriority(q, b) - getLexicalMatchPriority(q, a);
-        if (priorityDiff !== 0) return priorityDiff;
-
-        const scoreA =
-          typeof a.scoreSimilitud === 'number'
-            ? a.scoreSimilitud
-            : parseFloat(String(a.scoreSimilitud));
-        const scoreB =
-          typeof b.scoreSimilitud === 'number'
-            ? b.scoreSimilitud
-            : parseFloat(String(b.scoreSimilitud));
-        return scoreB - scoreA;
-      });
+      const existingScore = toNumericScore(existing.scoreSimilitud) ?? 0;
+      if (currentScore > existingScore) {
+        byDocId.set(row.id, row);
+      }
     }
 
-    // 3. Filtrado estricto >= umbral (65%) y justificación sin alucinaciones (RF-05, Regla IA-02)
-    const mappedResults = await Promise.all(
-      rawResults.map(async (doc) => {
-        const parsedScore =
-          typeof doc.scoreSimilitud === 'number'
-            ? doc.scoreSimilitud
-            : parseFloat(String(doc.scoreSimilitud));
+    return Array.from(byDocId.values());
+  }
 
-        const boostedScore =
-          modo === 'semantico'
-            ? this.applyCodeTitleBoost(parsedScore, getLexicalMatchPriority(q, doc))
-            : parsedScore;
+  public async searchDocuments(params: SearchQueryDTO): Promise<SearchExecutionResult> {
+    const startedAt = Date.now();
+    const threshold = env.SIMILARITY_THRESHOLD;
+    const rawQuery = params.q?.trim();
+    const sanitizedQuery = rawQuery ? PIISanitizer.sanitize(rawQuery) : undefined;
 
-        const formattedScore = parseFloat(clampScore(boostedScore).toFixed(4));
+    const limit = params.limit;
+    const offset =
+      params.offset !== undefined ? params.offset : ((params.page ?? 1) - 1) * limit;
+    const page = params.page ?? Math.floor(offset / limit) + 1;
 
-        if (formattedScore < minSimilarity) {
-          return null;
+    const modoSolicitado: SearchMode = params.modo;
+    // Si la consulta es solo por filtros o navegación de carpetas (sin texto libre), se ejecuta búsqueda convencional
+    const modoUtilizado: SearchMode = !rawQuery ? 'convencional' : modoSolicitado;
+    const isConventionalExplorer = modoSolicitado === 'convencional';
+    const hasDocMetaFilters = Boolean(params.tipo || params.formato || params.anio !== undefined);
+
+    let currentFolder: SearchFolderItem | null | undefined;
+    let breadcrumbs: SearchFolderBreadcrumb[] | undefined;
+    let carpetas: SearchFolderItem[] | undefined;
+
+    if (isConventionalExplorer) {
+      currentFolder = await this.vectorRepo.findFolderByIdWithCounts(params.carpetaId);
+      const [resolvedBreadcrumbs, resolvedFolders] = await Promise.all([
+        currentFolder
+          ? this.vectorRepo.findFolderBreadcrumbs(currentFolder.id)
+          : Promise.resolve<SearchFolderBreadcrumb[]>([]),
+        sanitizedQuery
+          ? this.vectorRepo.searchMatchingFolders(sanitizedQuery, params.carpetaId)
+          : !hasDocMetaFilters && currentFolder
+            ? this.vectorRepo.findDirectChildFolders(currentFolder.id)
+            : Promise.resolve<SearchFolderItem[]>([]),
+      ]);
+      breadcrumbs = resolvedBreadcrumbs;
+      carpetas = resolvedFolders;
+    }
+
+    // Al abrir la raíz en modo convencional sin texto ni filtros, mostrar únicamente los archivos directos de la raíz (estilo Dropbox)
+    const effectiveCarpetaId =
+      isConventionalExplorer &&
+      !sanitizedQuery &&
+      !hasDocMetaFilters &&
+      !params.carpetaId &&
+      !params.includeSubfolders &&
+      currentFolder
+        ? currentFolder.id
+        : params.carpetaId;
+
+    const filterCriteria: SearchFilterCriteria = {
+      carpetaId: effectiveCarpetaId,
+      includeSubfolders: params.includeSubfolders,
+      tipo: params.tipo,
+      formato: params.formato,
+      anio: params.anio,
+    };
+
+    let repoPage: RepositorySearchPage;
+
+    if (modoUtilizado === 'convencional') {
+      repoPage = await this.vectorRepo.searchConventionalDocuments(
+        sanitizedQuery,
+        filterCriteria,
+        limit,
+        offset
+      );
+    } else if (modoUtilizado === 'semantico') {
+      const queryVector = await this.aiService.generateEmbedding(sanitizedQuery ?? '', {
+        taskType: 'RETRIEVAL_QUERY',
+      });
+      repoPage = await this.vectorRepo.searchSemanticDocuments(
+        queryVector,
+        filterCriteria,
+        threshold,
+        limit,
+        offset,
+        sanitizedQuery
+      );
+    } else {
+      const queryVector = await this.aiService.generateEmbedding(sanitizedQuery ?? '', {
+        taskType: 'RETRIEVAL_QUERY',
+      });
+      repoPage = await this.vectorRepo.searchHybridDocuments(
+        queryVector,
+        sanitizedQuery ?? '',
+        filterCriteria,
+        threshold,
+        limit,
+        offset
+      );
+    }
+
+    const deduplicatedRows = this.deduplicateByBestDocument(repoPage.items);
+
+    const data: DocumentSearchResult[] = await Promise.all(
+      deduplicatedRows.map(async (doc) => {
+        const scoreSemantico = toNumericScore(doc.scoreSemantico);
+        const scoreLexico = toNumericScore(doc.scoreLexico);
+        const scoreSimilitud = toNumericScore(doc.scoreSimilitud) ?? 0;
+
+        const hasSemanticMatch = scoreSemantico !== null && scoreSemantico >= threshold;
+        const hasLexicalMatch = scoreLexico !== null && scoreLexico > 0;
+
+        let modoCoincidencia: SearchMode;
+        if (modoUtilizado === 'convencional') {
+          modoCoincidencia = 'convencional';
+        } else if (modoUtilizado === 'semantico') {
+          modoCoincidencia = 'semantico';
+        } else if (hasSemanticMatch && hasLexicalMatch) {
+          modoCoincidencia = 'hibrido';
+        } else if (hasSemanticMatch) {
+          modoCoincidencia = 'semantico';
+        } else {
+          modoCoincidencia = 'convencional';
         }
 
-        const justificacion = await this.aiService.buildJustification(
-          q,
-          doc.nombre,
-          doc.descripcion,
-          doc.fragmentoTexto
-        );
+        const sanitizedFragment = doc.fragmentoTexto
+          ? PIISanitizer.sanitize(doc.fragmentoTexto)
+          : null;
+
+        const justificationResult = await this.aiService.buildJustification({
+          query: sanitizedQuery,
+          documentTitle: doc.nombre,
+          codigoDocumental: doc.codigo,
+          tipo: doc.tipo,
+          formato: doc.formato,
+          anio: doc.anio,
+          carpetaMadre: doc.carpetaMadre,
+          documentDescription: doc.descripcion,
+          fragmentoTexto: sanitizedFragment,
+          numeroChunk: doc.numeroChunk,
+          scoreSimilitud,
+          scoreSemantico,
+          scoreLexico,
+          modo: modoCoincidencia,
+          similarityThreshold: threshold,
+        });
+
+        const cumpleUmbral =
+          modoCoincidencia === 'convencional'
+            ? scoreSimilitud > 0
+            : scoreSimilitud >= threshold;
 
         return {
           id: doc.id,
           codigo: doc.codigo || 'SIN CÓDIGO',
           nombre: doc.nombre,
           descripcion: doc.descripcion || '',
-          formato: doc.formato as DocumentSearchResult['formato'],
-          anio: doc.anio || 0,
+          formato: normalizeFormat(doc.formato),
+          tipo: doc.tipo ?? undefined,
+          anio: doc.anio ?? 0,
           rutaCompleta: doc.rutaCompleta,
           carpetaMadre: doc.carpetaMadre,
-          scoreSimilitud: formattedScore,
-          justificacion,
+          carpetaId: doc.carpetaId,
+          dropboxFileId: doc.dropboxFileId,
+          estaExcluido: false,
+          esVigente: true,
+          scoreSimilitud,
+          fragmentoTexto: sanitizedFragment,
+          extractoVerificado: justificationResult.extractoVerificado,
+          numeroChunk: doc.numeroChunk ?? null,
+          justificacion: justificationResult.justificacion,
+          evidenciaSuficiente: justificationResult.evidenciaSuficiente,
+          modoCoincidencia,
+          relevancia: {
+            scoreSimilitud,
+            scoreSemantico,
+            scoreLexico,
+            cumpleUmbral,
+            nivelAfinidad: resolveAffinityLevel(scoreSimilitud, threshold),
+          },
+          createdAt: toIsoString(doc.createdAt),
+          updatedAt: toIsoString(doc.updatedAt),
         };
       })
     );
 
-    return mappedResults.filter((item): item is NonNullable<typeof item> => item !== null);
-  }
+    const total = Math.max(repoPage.total, data.length);
+    const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
+    const tiempoRespuestaMs = Math.max(1, Date.now() - startedAt);
 
-  private applyCodeTitleBoost(baseScore: number, priority: number): number {
-    const safeBase = Number.isFinite(baseScore) ? baseScore : 0;
-    if (priority === 3) return Math.max(safeBase, 0.99);
-    if (priority === 2) return Math.min(1, Math.max(safeBase + 0.25, 0.92));
-    if (priority === 1) return Math.min(1, Math.max(safeBase + 0.15, 0.85));
-    return safeBase;
+    return {
+      modo: modoUtilizado,
+      modoSolicitado,
+      umbralSimilitud: threshold,
+      total,
+      count: data.length,
+      tiempoRespuestaMs,
+      pagination: {
+        page,
+        limit,
+        offset,
+        total,
+        totalPages,
+        hasNextPage: offset + data.length < total,
+        hasPrevPage: offset > 0,
+      },
+      filters: {
+        q: sanitizedQuery ?? null,
+        modo: modoUtilizado,
+        carpetaId: effectiveCarpetaId ?? null,
+        includeSubfolders: params.includeSubfolders,
+        tipo: params.tipo ?? null,
+        formato: params.formato ?? null,
+        anio: params.anio ?? null,
+      },
+      ...(isConventionalExplorer
+        ? {
+            currentFolder: currentFolder ?? null,
+            breadcrumbs: breadcrumbs ?? [],
+            carpetas: carpetas ?? [],
+          }
+        : {}),
+      data,
+    };
   }
 }

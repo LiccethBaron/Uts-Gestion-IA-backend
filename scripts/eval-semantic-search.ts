@@ -53,12 +53,12 @@ const normalizeCode = (code: string | null | undefined): string =>
 
 const parseCliArgs = (): {
   datasetPath: string;
-  mode: 'semantico' | 'convencional';
+  mode: 'semantico' | 'convencional' | 'hibrido';
   strict: boolean;
 } => {
   const args = process.argv.slice(2);
   let datasetPath = path.resolve(process.cwd(), 'scripts/golden-dataset.json');
-  let mode: 'semantico' | 'convencional' = 'semantico';
+  let mode: 'semantico' | 'convencional' | 'hibrido' = 'semantico';
   let strict = false;
 
   for (const arg of args) {
@@ -66,7 +66,7 @@ const parseCliArgs = (): {
       strict = true;
     } else if (arg.startsWith('--mode=')) {
       const value = arg.slice('--mode='.length).trim().toLowerCase();
-      if (value === 'semantico' || value === 'convencional') {
+      if (value === 'semantico' || value === 'convencional' || value === 'hibrido') {
         mode = value;
       }
     } else if (!arg.startsWith('--')) {
@@ -155,7 +155,7 @@ async function main(): Promise<void> {
 
     // 1. Ejecución en frío (sin caché para esta consulta)
     const coldStart = performance.now();
-    const results = await searchService.searchDocuments(searchParams);
+    const { data: results } = await searchService.searchDocuments(searchParams);
     const coldLatencyMs = Math.round(performance.now() - coldStart);
 
     // 2. Ejecución en caliente (midiendo impacto del caché LRU de embeddings)

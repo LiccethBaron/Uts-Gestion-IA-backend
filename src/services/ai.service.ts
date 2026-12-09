@@ -1,9 +1,34 @@
 import { env } from '../config/env.js';
+import { type SearchMode } from '../types/search.types.js';
 import { AppError } from '../utils/appError.js';
 import { PIISanitizer } from '../utils/piiSanitizer.js';
 
 export type EmbeddingMode = 'live' | 'mock';
 export type EmbeddingTaskType = 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY';
+
+export interface JustificationContext {
+  query?: string;
+  documentTitle: string;
+  codigoDocumental?: string | null;
+  tipo?: string | null;
+  formato?: string | null;
+  anio?: number | null;
+  carpetaMadre?: string | null;
+  documentDescription?: string | null;
+  fragmentoTexto?: string | null;
+  numeroChunk?: number | null;
+  scoreSimilitud: number;
+  scoreSemantico?: number | null;
+  scoreLexico?: number | null;
+  modo: SearchMode;
+  similarityThreshold?: number;
+}
+
+export interface JustificationResult {
+  justificacion: string;
+  evidenciaSuficiente: boolean;
+  extractoVerificado: string | null;
+}
 
 export interface AIHealthCheckResult {
   ok: boolean;
@@ -42,6 +67,7 @@ interface QueryCacheEntry {
 interface AIServiceOptions {
   apiKey?: string;
   modelName?: string;
+  generationModel?: string;
   dimension?: number;
   similarityThreshold?: number;
   sleep?: (ms: number) => Promise<void>;
@@ -86,10 +112,28 @@ const RETRY_SAFETY_BUFFER_MS = 1500;
 const INTER_BATCH_PAUSE_MS = 150;
 const DEFAULT_QUERY_CACHE_MAX_ENTRIES = 200;
 const DEFAULT_QUERY_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutos
+const DEFAULT_GENERATION_MODEL = 'gemini-2.0-flash';
+const JUSTIFICATION_LLM_TIMEOUT_MS = 4000;
 const MAX_EMBEDDING_TITLE_LENGTH = 200;
 const MAX_JUSTIFICATION_EXCERPT_LENGTH = 220;
 
 const SPANISH_STOPWORDS = new Set([
+  'de',
+  'la',
+  'el',
+  'en',
+  'y',
+  'o',
+  'a',
+  'los',
+  'las',
+  'un',
+  'una',
+  'unos',
+  'unas',
+  'del',
+  'al',
+  'por',
   'para',
   'con',
   'sin',
@@ -98,6 +142,7 @@ const SPANISH_STOPWORDS = new Set([
   'desde',
   'hasta',
   'hacia',
+  'que',
   'como',
   'donde',
   'cuando',
@@ -105,8 +150,13 @@ const SPANISH_STOPWORDS = new Set([
   'cuales',
   'quien',
   'quienes',
-  'este',
+  'su',
+  'sus',
+  'se',
+  'es',
+  'son',
   'esta',
+  'este',
   'estos',
   'estas',
   'ese',
@@ -115,16 +165,6 @@ const SPANISH_STOPWORDS = new Set([
   'esas',
   'aquel',
   'aquella',
-  'del',
-  'las',
-  'los',
-  'una',
-  'uno',
-  'unos',
-  'unas',
-  'por',
-  'que',
-  'sus',
   'mas',
   'pero',
   'todo',
@@ -143,75 +183,110 @@ const estimateTokenCount = (text: string): number => {
   return Math.max(1, Math.ceil(words * 1.4));
 };
 
-const normalizeAccents = (value: string): string =>
+const normalizeForMatching = (value: string): string =>
   value
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase();
 
-const extractQueryKeywords = (query: string): string[] => {
-  const tokens = normalizeAccents(query)
-    .split(/[^a-z0-9]+/)
-    .filter((token) => token.length >= 3 && !SPANISH_STOPWORDS.has(token));
+const extractMeaningfulTerms = (query: string): string[] => {
+  const raw = query
+    .trim()
+    .split(/\s+/)
+    .map((word) => word.replace(/^[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑüÜ-]+|[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑüÜ-]+$/g, ''))
+    .filter((word) => word.length >= 2);
 
-  return [...new Set(tokens)];
+  const nonStop = raw.filter((word) => !SPANISH_STOPWORDS.has(normalizeForMatching(word)));
+  const candidates = nonStop.length > 0 ? nonStop : raw;
+
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const term of candidates) {
+    const key = normalizeForMatching(term);
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(term);
+    }
+  }
+  return unique.slice(0, 8);
 };
 
-const truncateCleanly = (text: string, maxLength: number): string => {
-  const singleSpaced = text.replace(/\s+/g, ' ').trim();
-  if (singleSpaced.length <= maxLength) {
-    return singleSpaced;
-  }
-
-  const slice = singleSpaced.slice(0, maxLength);
-  const lastSpace = slice.lastIndexOf(' ');
-  const boundary = lastSpace >= Math.floor(maxLength * 0.6) ? lastSpace : maxLength;
-  return `${slice.slice(0, boundary).trim()}...`;
+const findMatchedTerms = (text: string, terms: string[]): string[] => {
+  if (!text || terms.length === 0) return [];
+  const normalizedText = normalizeForMatching(text);
+  return terms.filter((term) => normalizedText.includes(normalizeForMatching(term)));
 };
 
-const selectBestFragmentExcerpt = (sanitizedFragment: string, query: string): string => {
-  const cleanedFragment = sanitizedFragment.replace(/\s+/g, ' ').trim();
-  if (!cleanedFragment) return '';
-
-  const keywords = extractQueryKeywords(query);
-  const rawSegments = sanitizedFragment
-    .split(/(?<=[.!?;])\s+|\n+/)
-    .map((segment) => segment.replace(/\s+/g, ' ').trim())
-    .filter((segment) => segment.length >= 15);
-
-  if (rawSegments.length === 0) {
-    return truncateCleanly(cleanedFragment, MAX_JUSTIFICATION_EXCERPT_LENGTH);
+const extractGroundedExcerpt = (
+  fragment: string,
+  terms: string[],
+  maxLen = MAX_JUSTIFICATION_EXCERPT_LENGTH
+): string => {
+  const collapsed = fragment.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= maxLen) {
+    return collapsed;
   }
 
-  if (keywords.length === 0) {
-    return truncateCleanly(rawSegments[0], MAX_JUSTIFICATION_EXCERPT_LENGTH);
-  }
-
-  let bestSegment = rawSegments[0];
-  let bestScore = -1;
-
-  for (let i = 0; i < rawSegments.length; i++) {
-    const segment = rawSegments[i];
-    const normalizedSegment = normalizeAccents(segment);
-    let matchedKeywords = 0;
-
-    for (const keyword of keywords) {
-      if (normalizedSegment.includes(keyword)) {
-        matchedKeywords++;
+  const sentences = collapsed.split(/(?<=[.!?;])\s+/).filter((s) => s.length > 0);
+  if (sentences.length > 1 && terms.length > 0) {
+    let bestSentence = sentences[0];
+    let bestScore = -1;
+    for (const sentence of sentences) {
+      const hits = findMatchedTerms(sentence, terms).length;
+      const lengthBonus = sentence.length >= 40 && sentence.length <= 260 ? 0.25 : 0;
+      const score = hits + lengthBonus;
+      if (hits > 0 && score > bestScore) {
+        bestScore = score;
+        bestSentence = sentence;
       }
     }
-
-    // Preferimos segmentos con más términos coincidentes y longitud natural informativa
-    const lengthBonus = segment.length >= 40 && segment.length <= 260 ? 0.25 : 0;
-    const score = matchedKeywords + lengthBonus;
-
-    if (score > bestScore) {
-      bestScore = score;
-      bestSegment = segment;
+    if (bestScore > 0) {
+      if (bestSentence.length <= maxLen) {
+        return bestSentence;
+      }
+      return `${bestSentence.slice(0, maxLen - 1).trimEnd()}…`;
     }
   }
 
-  return truncateCleanly(bestSegment, MAX_JUSTIFICATION_EXCERPT_LENGTH);
+  if (terms.length > 0) {
+    const normalizedCollapsed = normalizeForMatching(collapsed);
+    let firstMatchIdx = -1;
+    for (const term of terms) {
+      const idx = normalizedCollapsed.indexOf(normalizeForMatching(term));
+      if (idx !== -1 && (firstMatchIdx === -1 || idx < firstMatchIdx)) {
+        firstMatchIdx = idx;
+      }
+    }
+    if (firstMatchIdx !== -1) {
+      const start = Math.max(0, firstMatchIdx - 60);
+      const end = Math.min(collapsed.length, start + maxLen);
+      const prefix = start > 0 ? '…' : '';
+      const suffix = end < collapsed.length ? '…' : '';
+      return `${prefix}${collapsed.slice(start, end).trim()}${suffix}`;
+    }
+  }
+
+  return `${collapsed.slice(0, maxLen - 1).trimEnd()}…`;
+};
+
+const buildVerifiedMetadataSummary = (ctx: JustificationContext): string => {
+  const parts: string[] = [];
+  if (ctx.codigoDocumental && ctx.codigoDocumental.trim() && ctx.codigoDocumental !== 'SIN CÓDIGO') {
+    parts.push(`código ${ctx.codigoDocumental.trim()}`);
+  }
+  if (ctx.tipo && ctx.tipo.trim()) {
+    parts.push(`tipo ${ctx.tipo.trim()}`);
+  }
+  if (ctx.formato && ctx.formato.trim()) {
+    parts.push(`formato ${ctx.formato.trim().toUpperCase()}`);
+  }
+  if (typeof ctx.anio === 'number' && ctx.anio > 0) {
+    parts.push(`año ${ctx.anio}`);
+  }
+  if (ctx.carpetaMadre && ctx.carpetaMadre.trim()) {
+    parts.push(`carpeta "${ctx.carpetaMadre.trim()}"`);
+  }
+  return parts.join(', ');
 };
 
 const parseDurationSeconds = (raw: string | null | undefined): number | null => {
@@ -235,6 +310,7 @@ const parseDurationSeconds = (raw: string | null | undefined): number | null => 
 export class AIService {
   private readonly apiKey: string | undefined;
   private readonly modelName: string;
+  private readonly generationModel: string;
   private readonly dimension: number;
   private readonly similarityThreshold: number;
   private readonly sleep: (ms: number) => Promise<void>;
@@ -247,6 +323,9 @@ export class AIService {
     const trimmedKey = rawKey?.trim();
     this.apiKey = trimmedKey && trimmedKey.length > 0 ? trimmedKey : undefined;
     this.modelName = (options?.modelName ?? env.EMBEDDING_MODEL).trim().replace(/^models\//, '');
+    this.generationModel = (options?.generationModel ?? DEFAULT_GENERATION_MODEL)
+      .trim()
+      .replace(/^models\//, '');
     this.dimension = options?.dimension ?? env.EMBEDDING_DIMENSION;
     this.similarityThreshold = options?.similarityThreshold ?? env.SIMILARITY_THRESHOLD;
     this.sleep = options?.sleep ?? defaultSleep;
@@ -464,34 +543,235 @@ export class AIService {
   }
 
   /**
-   * Construye una justificación explicativa extractiva basada estrictamente en el `fragmentoTexto`
-   * ganador recuperado de `documento_vector` y metadatos oficiales verificados (RF-05, Regla IA-02).
-   * Cero alucinación, 0 ms de latencia externa y 0 consumo adicional de cuota API.
+   * Construye una justificación explicativa de relevancia documental (RF-05 / PDG-25).
+   * Cumple estrictamente la Regla IA-02 (Política de Cero Alucinación):
+   * - Se apoya exclusivamente en fragmentos reales recuperados (`fragmentoTexto`) y metadatos verificados.
+   * - Nunca inventa atributos ni hechos no presentes en el documento fuente.
+   * - Cuando hay GEMINI_API_KEY y evidencia semántica sobre el umbral, intenta síntesis controlada
+   *   estrictamente anclada al fragmento y con respaldo determinista automático ante fallos o timeout.
+   * - Cuando la evidencia es insuficiente o la afinidad está por debajo del umbral, lo indica explícitamente.
    */
-  public async buildJustification(
-    query: string,
-    documentTitle: string,
-    documentDescription?: string | null,
-    matchedFragment?: string | null
-  ): Promise<string> {
-    const sanitizedQuery = PIISanitizer.sanitize(query).trim();
-    const sanitizedTitle = PIISanitizer.sanitize(documentTitle).trim();
-    const cleanDesc = documentDescription ? PIISanitizer.sanitize(documentDescription).trim() : '';
-    const cleanFragment = matchedFragment ? PIISanitizer.sanitize(matchedFragment).trim() : '';
+  public async buildJustification(context: JustificationContext): Promise<JustificationResult> {
+    const threshold = context.similarityThreshold ?? this.similarityThreshold;
+    const sanitizedQuery = context.query ? PIISanitizer.sanitize(context.query).trim() : '';
+    const sanitizedTitle = PIISanitizer.sanitize(context.documentTitle).trim();
+    const sanitizedFragment = context.fragmentoTexto
+      ? PIISanitizer.sanitize(context.fragmentoTexto).trim()
+      : '';
+    const sanitizedDescription = context.documentDescription
+      ? PIISanitizer.sanitize(context.documentDescription).trim()
+      : '';
+    const metadataSummary = buildVerifiedMetadataSummary(context);
+    const metaParens = metadataSummary ? ` (${metadataSummary})` : '';
+    const chunkLabel =
+      typeof context.numeroChunk === 'number' ? ` (fragmento #${context.numeroChunk})` : '';
 
-    if (cleanFragment.length >= 20) {
-      const excerpt = selectBestFragmentExcerpt(cleanFragment, sanitizedQuery);
-      if (excerpt.length >= 15) {
-        return `Coincidencia verificada en "${sanitizedTitle}" para "${sanitizedQuery}": «${excerpt}»`;
+    // Caso 1: Búsqueda únicamente por filtros estructurados (sin texto libre)
+    if (!sanitizedQuery) {
+      const excerpt = sanitizedFragment ? extractGroundedExcerpt(sanitizedFragment, []) : null;
+      const baseText = `El documento "${sanitizedTitle}"${metaParens} coincide con los filtros de metadatos verificados aplicados en la consulta.`;
+      const detail = excerpt
+        ? ` Extracto indexado${chunkLabel}: "${excerpt}".`
+        : ' No se evaluaron fragmentos de texto porque la búsqueda se realizó solo mediante filtros estructurados.';
+
+      return {
+        justificacion: `${baseText}${detail}`,
+        evidenciaSuficiente: true,
+        extractoVerificado: excerpt,
+      };
+    }
+
+    const terms = extractMeaningfulTerms(sanitizedQuery);
+    const matchedFragmentTerms = findMatchedTerms(sanitizedFragment, terms);
+
+    const matchedMetadataFields: string[] = [];
+    const matchedMetadataTermsSet = new Set<string>();
+    const inspectField = (label: string, value?: string | null) => {
+      if (!value) return;
+      const hits = findMatchedTerms(value, terms);
+      if (hits.length > 0) {
+        matchedMetadataFields.push(label);
+        for (const hit of hits) matchedMetadataTermsSet.add(hit);
       }
+    };
+
+    inspectField('código documental', context.codigoDocumental);
+    inspectField('nombre', sanitizedTitle);
+    inspectField('descripción', sanitizedDescription);
+    inspectField('tipo documental', context.tipo);
+
+    const matchedMetadataTerms = Array.from(matchedMetadataTermsSet);
+    const semanticScore =
+      typeof context.scoreSemantico === 'number' ? context.scoreSemantico : null;
+    const lexicalScore = typeof context.scoreLexico === 'number' ? context.scoreLexico : null;
+    const meetsSemanticThreshold = context.scoreSimilitud >= threshold;
+
+    const thresholdPct = Math.round(threshold * 100);
+
+    // Caso 2: Modo semántico por debajo del umbral institucional (Regla IA-02)
+    if (context.modo === 'semantico' && !meetsSemanticThreshold) {
+      return {
+        justificacion: `Baja afinidad semántica (${Math.round(context.scoreSimilitud * 100)}% < umbral institucional del ${thresholdPct}%): no existe evidencia suficiente en los fragmentos recuperados para respaldar una coincidencia directa.`,
+        evidenciaSuficiente: false,
+        extractoVerificado: null,
+      };
     }
 
-    if (cleanDesc.length > 0) {
-      const summaryDesc = truncateCleanly(cleanDesc, MAX_JUSTIFICATION_EXCERPT_LENGTH);
-      return `Coincidencia en los metadatos oficiales de "${sanitizedTitle}" para "${sanitizedQuery}": ${summaryDesc}`;
+    // Caso 3: Evidencia real respaldada por fragmento recuperado (`fragmentoTexto`)
+    if (sanitizedFragment.length > 0) {
+      const hasSemanticEvidence =
+        (semanticScore !== null && semanticScore >= threshold) ||
+        (context.modo === 'semantico' && meetsSemanticThreshold);
+      const hasFragmentLexicalEvidence = matchedFragmentTerms.length > 0;
+      const hasMetadataLexicalEvidence = matchedMetadataFields.length > 0;
+
+      if (!hasSemanticEvidence && !hasFragmentLexicalEvidence && !hasMetadataLexicalEvidence) {
+        if ((lexicalScore ?? 0) <= 0) {
+          return {
+            justificacion: `Evidencia insuficiente: los fragmentos recuperados y metadatos verificados de "${sanitizedTitle}"${metaParens} no muestran coincidencias suficientes para justificar una relación directa con "${sanitizedQuery}".`,
+            evidenciaSuficiente: false,
+            extractoVerificado: null,
+          };
+        }
+      }
+
+      const excerpt = extractGroundedExcerpt(sanitizedFragment, terms);
+
+      // Si hay GEMINI_API_KEY y evidencia semántica sobre el umbral, intentar síntesis estrictamente anclada
+      if (this.apiKey && hasSemanticEvidence) {
+        const llmGrounded = await this.tryGenerateGroundedLlmExplanation({
+          query: sanitizedQuery,
+          documentTitle: sanitizedTitle,
+          metadataSummary,
+          fragmentExcerpt: excerpt,
+          numeroChunk: context.numeroChunk,
+          similarityPct: Math.round((semanticScore ?? context.scoreSimilitud) * 100),
+        });
+        if (llmGrounded) {
+          return {
+            justificacion: llmGrounded,
+            evidenciaSuficiente: true,
+            extractoVerificado: excerpt,
+          };
+        }
+      }
+
+      const evidenceReasons: string[] = [];
+      if (hasSemanticEvidence) {
+        const displayedScore = semanticScore ?? context.scoreSimilitud;
+        evidenceReasons.push(
+          `similitud semántica verificada del ${Math.round(displayedScore * 100)}%`
+        );
+      }
+      if (hasFragmentLexicalEvidence) {
+        evidenceReasons.push(
+          `coincidencia directa en el contenido con los términos [${matchedFragmentTerms.join(', ')}]`
+        );
+      }
+      if (hasMetadataLexicalEvidence) {
+        evidenceReasons.push(
+          `coincidencia en metadatos verificados (${matchedMetadataFields.join(', ')})`
+        );
+      }
+      if (evidenceReasons.length === 0) {
+        evidenceReasons.push('coincidencia léxica en texto completo en español');
+      }
+
+      return {
+        justificacion: `El documento "${sanitizedTitle}"${metaParens} presenta ${evidenceReasons.join(' y ')}. Extracto real recuperado${chunkLabel}: "${excerpt}".`,
+        evidenciaSuficiente: true,
+        extractoVerificado: excerpt,
+      };
     }
 
-    return `El documento "${sanitizedTitle}" coincide con los criterios oficiales de la consulta "${sanitizedQuery}".`;
+    // Caso 4: Sin fragmento vectorizado (documento aún no vectorizado en modo convencional/híbrido)
+    if (matchedMetadataFields.length > 0 || (lexicalScore ?? 0) > 0) {
+      const fieldsText =
+        matchedMetadataFields.length > 0
+          ? matchedMetadataFields.join(', ')
+          : 'metadatos indexados en texto completo';
+      const termsText =
+        matchedMetadataTerms.length > 0
+          ? ` para los términos [${matchedMetadataTerms.join(', ')}]`
+          : '';
+      const descNote = sanitizedDescription
+        ? ` Descripción verificada: "${extractGroundedExcerpt(sanitizedDescription, terms, 160)}".`
+        : '';
+
+      return {
+        justificacion: `El documento "${sanitizedTitle}"${metaParens} coincide por búsqueda convencional en sus metadatos verificados (${fieldsText})${termsText}.${descNote} Este documento aún no tiene fragmentos vectorizados para citar un extracto interno.`,
+        evidenciaSuficiente: true,
+        extractoVerificado: null,
+      };
+    }
+
+    // Caso 5: Sin fragmentos ni coincidencias verificables
+    return {
+      justificacion: `Evidencia insuficiente: no se encontraron fragmentos recuperados ni coincidencias verificables en los metadatos de "${sanitizedTitle}"${metaParens} para la consulta "${sanitizedQuery}".`,
+      evidenciaSuficiente: false,
+      extractoVerificado: null,
+    };
+  }
+
+  /**
+   * Síntesis opcional con Gemini anclada estrictamente al fragmento real y metadatos verificados (Regla IA-02).
+   * Usa la cabecera segura `x-goog-api-key`. Si falla o excede el tiempo límite, retorna null para usar
+   * el respaldo extractivo determinista 100% anclado al fragmento real.
+   */
+  private async tryGenerateGroundedLlmExplanation(input: {
+    query: string;
+    documentTitle: string;
+    metadataSummary: string;
+    fragmentExcerpt: string;
+    numeroChunk?: number | null;
+    similarityPct: number;
+  }): Promise<string | null> {
+    if (!this.apiKey) return null;
+
+    const prompt = [
+      'Eres un asistente documental institucional con política estricta de CERO ALUCINACIONES.',
+      'Redacta máximo 2 frases en español explicando por qué el documento coincide con la consulta.',
+      'REGLAS OBLIGATORIAS:',
+      '1. Usa ÚNICAMENTE el fragmento literal y los metadatos verificados provistos abajo.',
+      '2. PROHIBIDO inventar datos, artículos, fechas, procedimientos o atributos que no aparezcan explícitamente.',
+      '3. Incluye una cita breve literal del fragmento entre comillas.',
+      `Consulta sanitizada: "${input.query}"`,
+      `Título verificado: "${input.documentTitle}"`,
+      `Metadatos verificados: ${input.metadataSummary || 'sin metadatos adicionales'}`,
+      `Similitud verificada: ${input.similarityPct}%`,
+      `Fragmento real${typeof input.numeroChunk === 'number' ? ` #${input.numeroChunk}` : ''}: "${input.fragmentExcerpt}"`,
+    ].join('\n');
+
+    try {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.generationModel)}:generateContent`;
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': this.apiKey,
+        },
+        signal: AbortSignal.timeout(JUSTIFICATION_LLM_TIMEOUT_MS),
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature: 0,
+            maxOutputTokens: 160,
+          },
+        }),
+      });
+
+      if (!response.ok) {
+        return null;
+      }
+
+      const data = (await response.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+      return text && text.length > 0 ? PIISanitizer.sanitize(text) : null;
+    } catch {
+      return null;
+    }
   }
 
   /**

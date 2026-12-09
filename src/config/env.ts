@@ -41,7 +41,7 @@ const EnvSchema = z
       .transform((val) => val.trim().replace(/^models\//, '') || 'gemini-embedding-001')
       .pipe(z.enum(['gemini-embedding-001', 'text-embedding-004'])),
     EMBEDDING_DIMENSION: z.coerce.number().int().positive().default(768),
-    SIMILARITY_THRESHOLD: z.coerce.number().min(0).max(1).default(0.65),
+    SIMILARITY_THRESHOLD: z.coerce.number().min(0).max(1).default(0.6),
   })
   .superRefine((val, ctx) => {
     if (

@@ -16,6 +16,23 @@ const optionalYearSchema = z.preprocess(
   z.coerce.number().int().min(1980).max(2100).optional()
 );
 
+const optionalNullableCodigoDocumental = z.preprocess(
+  (value: unknown) => {
+    if (value === undefined) return undefined;
+    if (value === null) return null;
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      return trimmed === '' ? null : trimmed;
+    }
+    return value;
+  },
+  z
+    .string()
+    .max(100, 'El código documental no puede superar 100 caracteres')
+    .nullable()
+    .optional()
+);
+
 /**
  * Esquema para CU07: Modificar / actualizar metadatos y vínculo de archivo en Dropbox
  */
@@ -24,7 +41,7 @@ export const UpdateDocumentMetadataSchema = z.object({
     emptyToUndefined,
     z.string().uuid('ID de carpeta inválido').optional()
   ),
-  codigoDocumental: optionalTrimmedString(1, 'El código documental no puede estar vacío'),
+  codigoDocumental: optionalNullableCodigoDocumental,
   nombre: optionalTrimmedString(3, 'El nombre debe tener al menos 3 caracteres'),
   descripcion: z.string().trim().optional(),
   tipo: z.string().trim().optional(),
@@ -42,7 +59,7 @@ export type UpdateDocumentMetadataDTO = z.infer<typeof UpdateDocumentMetadataSch
  */
 export const LinkDropboxFileSchema = z.object({
   carpetaId: z.string().uuid('ID de carpeta inválido'),
-  codigoDocumental: z.string().trim().min(1, 'El código documental es obligatorio'),
+  codigoDocumental: optionalNullableCodigoDocumental,
   dropboxFileId: optionalTrimmedString(3, 'El ID de archivo de Dropbox es obligatorio'),
   nombre: z.string().trim().min(3, 'El nombre debe tener al menos 3 caracteres'),
   descripcion: z.string().trim().optional(),
