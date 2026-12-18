@@ -13,10 +13,15 @@ export class TextChunker {
   private static readonly DEFAULT_OVERLAP = 80;    // ~100 tokens
 
   public static split(text: string, options?: ChunkOptions): string[] {
-    const chunkSize = options?.chunkSizeWords ?? this.DEFAULT_CHUNK_SIZE;
-    const overlap = options?.overlapWords ?? this.DEFAULT_OVERLAP;
+    const chunkSize = Math.max(1, options?.chunkSizeWords ?? this.DEFAULT_CHUNK_SIZE);
+    const requestedOverlap = Math.max(0, options?.overlapWords ?? this.DEFAULT_OVERLAP);
+    const overlap = Math.min(requestedOverlap, Math.max(0, chunkSize - 1));
 
     const words = text.split(/\s+/).filter(Boolean);
+    if (words.length === 0) {
+      return [];
+    }
+
     if (words.length <= chunkSize) {
       return [words.join(' ')];
     }

@@ -1,14 +1,16 @@
 import express from 'express';
-import cors from 'cors';
-import helmet from 'helmet';
 import { env } from './config/env.js';
 import { prisma } from './config/database.js';
 import { VectorRepository } from './repositories/vector.repository.js';
+import { DocumentRepository } from './repositories/document.repository.js';
+import { UserRepository } from './repositories/user.repository.js';
+import { AuditRepository } from './repositories/audit.repository.js';
 import { AIService } from './services/ai.service.js';
 import { SearchService } from './services/search.service.js';
 import { DropboxService } from './services/dropbox.service.js';
 import { ParserService } from './services/parser.service.js';
 import { SyncService } from './services/sync.service.js';
+import { AuthService } from './services/auth.service.js';
 
 import { SearchController } from './controllers/search.controller.js';
 import { DocumentController } from './controllers/document.controller.js';
@@ -16,48 +18,70 @@ import { AuthController } from './controllers/auth.controller.js';
 import { AdminController } from './controllers/admin.controller.js';
 import { WebhookController } from './controllers/webhook.controller.js';
 
+import { corsMiddleware } from './middlewares/cors.middleware.js';
+import { helmetMiddleware } from './middlewares/helmet.middleware.js';
 import { validateRequest } from './middlewares/validator.middleware.js';
 import { errorHandler } from './middlewares/errorHandler.middleware.js';
-import { authenticateJWT } from './middlewares/auth.middleware.js';
+import { createAuthenticateJWT, createOptionalAuthenticateJWT } from './middlewares/auth.middleware.js';
 import { requireRole } from './middlewares/rbac.middleware.js';
 import { auditQuery } from './middlewares/audit.middleware.js';
 import { publicApiRateLimiter, authRateLimiter } from './middlewares/rateLimit.middleware.js';
 import { validateDropboxWebhook } from './middlewares/dropboxWebhook.middleware.js';
+import { uploadDocumentFile } from './middlewares/upload.middleware.js';
 
 import { SearchQuerySchema } from './dtos/search.dto.js';
-import { LoginSchema, CreateUserSchema } from './dtos/auth.dto.js';
+import {
+  LoginSchema,
+  CreateUserSchema,
+  ListUsersQuerySchema,
+  UpdateUserParamsSchema,
+  UpdateUserSchema,
+} from './dtos/auth.dto.js';
 import {
   UpdateDocumentMetadataSchema,
   LinkDropboxFileSchema,
+  CreateFolderSchema,
+  UpdateFolderSchema,
   AuditLogQuerySchema,
+  DocumentIdParamSchema,
+  ListDocumentsQuerySchema,
+  DeleteDocumentQuerySchema,
 } from './dtos/document.dto.js';
 
 export const createApp = () => {
   const app = express();
 
   // 1. Capa de Seguridad de Cabeceras (Helmet) y CORS (Imagen 3)
-  app.use(
-    helmet({
-      contentSecurityPolicy: false, // Compatible con APIs REST
-      crossOriginEmbedderPolicy: false,
-    })
-  );
-  app.use(cors());
+  app.use(helmetMiddleware);
+  app.use(corsMiddleware);
   app.use(express.json());
 
   // 2. Inyección de Dependencias
   const vectorRepo = new VectorRepository(prisma);
+  const documentRepo = new DocumentRepository(prisma);
+  const userRepo = new UserRepository(prisma);
+  const auditRepo = new AuditRepository(prisma);
   const aiService = new AIService();
   const dropboxService = new DropboxService();
   const parserService = new ParserService();
   const searchService = new SearchService(vectorRepo, aiService);
-  const syncService = new SyncService(prisma, dropboxService, parserService, aiService);
+  const syncService = new SyncService(
+    prisma,
+    dropboxService,
+    parserService,
+    aiService,
+    documentRepo,
+    auditRepo
+  );
+  const authService = new AuthService(userRepo, auditRepo);
+  const authenticateJWT = createAuthenticateJWT(authService, userRepo);
+  const optionalAuthenticateJWT = createOptionalAuthenticateJWT(authService, userRepo);
 
   // 3. Controladores
   const searchController = new SearchController(searchService);
-  const documentController = new DocumentController(dropboxService);
-  const authController = new AuthController();
-  const adminController = new AdminController(syncService);
+  const documentController = new DocumentController(dropboxService, documentRepo, syncService);
+  const authController = new AuthController(authService);
+  const adminController = new AdminController(syncService, vectorRepo, aiService);
   const webhookController = new WebhookController(syncService);
 
   // 4. Verificación de Salud
@@ -71,14 +95,16 @@ export const createApp = () => {
     '/api/search',
     publicApiRateLimiter,
     validateRequest(SearchQuerySchema, 'query'),
+    optionalAuthenticateJWT,
     auditQuery('BUSQUEDA'),
     searchController.execute
   );
 
-  // CU03: Previsualizar detalle del documento, metadatos y vigencia
+  // CU03 / PDG-46: Previsualizar detalle del documento, metadatos y vigencia
   app.get(
     '/api/documents/preview/:id',
     publicApiRateLimiter,
+    validateRequest(DocumentIdParamSchema, 'params'),
     documentController.getPreview
   );
 
@@ -86,7 +112,44 @@ export const createApp = () => {
   app.get(
     '/api/documents/:id/download',
     publicApiRateLimiter,
+    optionalAuthenticateJWT,
     documentController.downloadDocument
+  );
+
+  // Carpetas institucionales sincronizadas desde Dropbox
+  app.get('/api/folders', publicApiRateLimiter, documentController.getFolders);
+  app.get('/api/folders/:id', publicApiRateLimiter, documentController.getFolderById);
+
+  // Archivos existentes en Dropbox dentro de una carpeta específica (para selector en UI Admin)
+  app.get(
+    '/api/folders/:id/dropbox-files',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
+    documentController.getFolderDropboxFiles
+  );
+
+  // CRUD Administrativo de Carpetas en Dropbox y Base de Datos
+  app.post(
+    '/api/folders',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
+    validateRequest(CreateFolderSchema, 'body'),
+    documentController.createFolder
+  );
+
+  app.patch(
+    '/api/folders/:id',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
+    validateRequest(UpdateFolderSchema, 'body'),
+    documentController.updateFolder
+  );
+
+  app.delete(
+    '/api/folders/:id',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
+    documentController.deleteFolder
   );
 
   // --- WEBHOOKS: NOTIFICACIONES AUTOMÁTICAS DE DROPBOX (Imagen 3) ---
@@ -121,7 +184,27 @@ export const createApp = () => {
     authController.login
   );
 
-  // CU06: Gestionar / Crear cuentas de administradores
+  // Perfil / validación de sesión JWT activa
+  app.get('/api/auth/me', authenticateJWT, authController.me);
+
+  // CU06: Catálogo de roles administrativos
+  app.get(
+    '/api/admin/roles',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR'),
+    authController.listRoles
+  );
+
+  // CU06: Listar y filtrar cuentas administrativas
+  app.get(
+    '/api/admin/users',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR'),
+    validateRequest(ListUsersQuerySchema, 'query'),
+    authController.listUsers
+  );
+
+  // CU06: Crear cuenta de administrador o subadministrador
   app.post(
     '/api/admin/users',
     authenticateJWT,
@@ -130,22 +213,71 @@ export const createApp = () => {
     authController.createSubadmin
   );
 
-  // CU07: Registrar / Modificar metadatos de documentos
+  // CU06: Actualizar datos, rol, contraseña o estado activo (baja lógica)
+  app.patch(
+    '/api/admin/users/:id',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR'),
+    validateRequest(UpdateUserParamsSchema, 'params'),
+    validateRequest(UpdateUserSchema, 'body'),
+    authController.updateUser
+  );
+
+  // CU07: Registrar / Modificar metadatos y reemplazar documento en Dropbox
   app.patch(
     '/api/documents/:id/metadata',
     authenticateJWT,
     requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
+    uploadDocumentFile,
     validateRequest(UpdateDocumentMetadataSchema, 'body'),
     documentController.updateMetadata
   );
 
-  // CU08: Cargar / asociar / vincular archivo en Dropbox
+  // PDG-45: Listar documentos administrativos con búsqueda, filtros y paginación
+  app.get(
+    '/api/documents',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
+    validateRequest(ListDocumentsQuerySchema, 'query'),
+    documentController.getDocuments
+  );
+
+  // CU08: Crear / asociar / vincular archivo en Dropbox con sus metadatos
   app.post(
     '/api/documents/link-dropbox',
     authenticateJWT,
     requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
+    uploadDocumentFile,
     validateRequest(LinkDropboxFileSchema, 'body'),
     documentController.linkDropboxFile
+  );
+
+  app.post(
+    '/api/documents',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
+    uploadDocumentFile,
+    validateRequest(LinkDropboxFileSchema, 'body'),
+    documentController.linkDropboxFile
+  );
+
+  // PDG-51: Reindexación y vectorización bajo demanda
+  app.post(
+    '/api/documents/:id/reindex',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
+    validateRequest(DocumentIdParamSchema, 'params'),
+    documentController.reindexDocument
+  );
+
+  // PDG-48: Eliminar documento físicamente en Dropbox y en PostgreSQL con auditoría
+  app.delete(
+    '/api/documents/:id',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
+    validateRequest(DocumentIdParamSchema, 'params'),
+    validateRequest(DeleteDocumentQuerySchema, 'query'),
+    documentController.deleteDocument
   );
 
   // CU09: Consultar historial de auditoría y cambios (LOGS_USER)
@@ -163,6 +295,14 @@ export const createApp = () => {
     authenticateJWT,
     requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
     adminController.getMetrics
+  );
+
+  // Diagnóstico de conectividad IA y almacén vectorial pgvector/HNSW
+  app.get(
+    '/api/admin/ai-health',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
+    adminController.getAIHealth
   );
 
   // Disparo manual de sincronización

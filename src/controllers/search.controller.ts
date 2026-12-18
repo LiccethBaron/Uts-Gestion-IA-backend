@@ -12,12 +12,11 @@ export class SearchController {
   public execute = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const queryParams = req.query as unknown as SearchQueryDTO;
-      const results = await this.searchService.searchDocuments(queryParams);
+      const result = await this.searchService.searchDocuments(queryParams);
 
       res.status(200).json({
         success: true,
-        count: results.length,
-        data: results,
+        ...result,
       });
     } catch (error) {
       next(error);

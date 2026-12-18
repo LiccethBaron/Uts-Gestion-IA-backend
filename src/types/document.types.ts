@@ -1,9 +1,11 @@
 import { type DocumentFormat } from './search.types.js';
 
+export type ExtractionStatus = 'RECONOCIDO' | 'VECTORIZADO' | 'DESCONOCIDO' | 'REINDEXAR';
+
 export interface DocumentoLecturaItem {
   id: string;
   documentoId: string;
-  estadoExtraccion: 'RECONOCIDO' | 'DESCONOCIDO' | 'REINDEXAR';
+  estadoExtraccion: ExtractionStatus;
   hashContenido: string;
   fechaCambio: Date;
   fechaCreacion: Date;

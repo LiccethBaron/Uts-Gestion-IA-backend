@@ -7,7 +7,27 @@ export const validateRequest = (schema: ZodType, part: RequestPart = 'body') => 
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const parsed = await schema.parseAsync(req[part]);
-      req[part] = parsed;
+      if (part === 'body') {
+        req.body = parsed;
+      } else {
+        // Express 5: req.query / req.params son getters de solo lectura
+        Object.defineProperty(req, part, {
+          value: parsed,
+          writable: true,
+          configurable: true,
+          enumerable: true,
+        });
+      }
+      if (part === 'query') {
+        Object.defineProperty(req, 'query', {
+          value: parsed,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } else {
+        req[part] = parsed;
+      }
       next();
     } catch (error) {
       if (error instanceof ZodError) {
@@ -25,4 +45,3 @@ export const validateRequest = (schema: ZodType, part: RequestPart = 'body') => 
     }
   };
 };
-
