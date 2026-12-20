@@ -1,14 +1,3 @@
-import {
-  FormatError,
-  InvalidPDFException,
-  PasswordException,
-  PDFParse,
-  VerbosityLevel,
-} from 'pdf-parse';
-import mammoth from 'mammoth';
-import WordExtractor from 'word-extractor';
-import * as XLSX from 'xlsx';
-
 export type ExtractionFailureReason =
   | 'EMPTY_FILE'
   | 'UNSUPPORTED_FORMAT'
@@ -24,6 +13,60 @@ export interface ExtractedDocumentData {
   failureReason?: ExtractionFailureReason;
   errorMessage?: string;
 }
+
+interface MammothModuleLike {
+  extractRawText: (input: { buffer: Buffer }) => Promise<{
+    value: string;
+    messages: Array<{ type: string; message: string }>;
+  }>;
+}
+
+interface ExtractedWordDocLike {
+  getHeaders: (options?: { includeFooters?: boolean }) => string;
+  getBody: () => string;
+  getTextboxes: () => string;
+  getFootnotes: () => string;
+  getEndnotes: () => string;
+  getFooters: () => string;
+}
+
+interface WordExtractorInstanceLike {
+  extract: (input: Buffer) => Promise<ExtractedWordDocLike>;
+}
+
+type WordExtractorConstructorLike = new () => WordExtractorInstanceLike;
+type XlsxModule = typeof import('xlsx');
+
+const loadMammoth = async (): Promise<MammothModuleLike> => {
+  const mod = (await import('mammoth')) as unknown as {
+    default?: MammothModuleLike;
+    extractRawText?: MammothModuleLike['extractRawText'];
+  };
+
+  if (typeof mod.extractRawText === 'function') {
+    return { extractRawText: mod.extractRawText };
+  }
+  if (mod.default && typeof mod.default.extractRawText === 'function') {
+    return mod.default;
+  }
+
+  throw new Error('No se pudo cargar el módulo mammoth para extracción DOCX');
+};
+
+const loadXlsx = async (): Promise<XlsxModule> => {
+  const mod = (await import('xlsx')) as unknown as Partial<XlsxModule> & {
+    default?: Partial<XlsxModule>;
+  };
+
+  if (typeof mod.read === 'function' && mod.utils) {
+    return mod as XlsxModule;
+  }
+  if (mod.default && typeof mod.default.read === 'function' && mod.default.utils) {
+    return mod.default as XlsxModule;
+  }
+
+  throw new Error('No se pudo cargar el módulo xlsx para extracción de hojas de cálculo');
+};
 
 const MIN_USEFUL_NON_WHITESPACE_CHARS = 20;
 const MIN_USEFUL_ALPHANUMERIC_CHARS = 10;
@@ -67,9 +110,10 @@ const classifyExtractionError = (
 ): { reason: ExtractionFailureReason; message: string } => {
   const rawMessage = extractErrorMessage(error);
   const lower = rawMessage.toLowerCase();
+  const errorName = error instanceof Error ? error.name : '';
 
   if (
-    error instanceof PasswordException ||
+    errorName === 'PasswordException' ||
     looksLikeEncryptedOleContainer(buffer) ||
     lower.includes('password') ||
     lower.includes('encrypted') ||
@@ -83,8 +127,8 @@ const classifyExtractionError = (
   }
 
   if (
-    error instanceof InvalidPDFException ||
-    error instanceof FormatError ||
+    errorName === 'InvalidPDFException' ||
+    errorName === 'FormatError' ||
     lower.includes('invalid pdf') ||
     lower.includes('corrupt') ||
     lower.includes('central directory') ||
@@ -108,10 +152,32 @@ const classifyExtractionError = (
 };
 
 export class ParserService {
-  private readonly wordExtractor: WordExtractor;
+  private wordExtractor: WordExtractorInstanceLike | null = null;
 
-  constructor() {
-    this.wordExtractor = new WordExtractor();
+  constructor() {}
+
+  private async getWordExtractor(): Promise<WordExtractorInstanceLike> {
+    if (this.wordExtractor) {
+      return this.wordExtractor;
+    }
+
+    const mod = (await import('word-extractor')) as unknown as {
+      default?: WordExtractorConstructorLike | { default?: WordExtractorConstructorLike };
+    };
+
+    const WordExtractorCtor =
+      typeof mod.default === 'function'
+        ? mod.default
+        : typeof mod.default?.default === 'function'
+          ? mod.default.default
+          : null;
+
+    if (!WordExtractorCtor) {
+      throw new Error('No se pudo inicializar el extractor de documentos .doc');
+    }
+
+    this.wordExtractor = new WordExtractorCtor();
+    return this.wordExtractor;
   }
 
   /**
@@ -183,7 +249,7 @@ export class ParserService {
           break;
         case 'xlsx':
         case 'xls':
-          extracted = this.parseSpreadsheet(buffer, cleanFormat);
+          extracted = await this.parseSpreadsheet(buffer, cleanFormat);
           break;
         default:
           return {
@@ -246,6 +312,9 @@ export class ParserService {
   }
 
   private async parsePdf(buffer: Buffer): Promise<{ text: string; metadata: Record<string, string> }> {
+    // Carga diferida para evitar inicializar pdfjs-dist / @napi-rs/canvas en el arranque serverless
+    const { PDFParse, VerbosityLevel } = await import('pdf-parse');
+
     // Copia defensiva a Uint8Array para evitar transferir/mutar el Buffer original del llamador
     const dataCopy = Uint8Array.from(buffer);
     const parser = new PDFParse({
@@ -288,6 +357,7 @@ export class ParserService {
       return this.parseDoc(buffer);
     }
 
+    const mammoth = await loadMammoth();
     const result = await mammoth.extractRawText({ buffer });
     const warningsCount = result.messages.filter((msg) => msg.type === 'warning').length;
 
@@ -310,7 +380,8 @@ export class ParserService {
       return this.parseDocx(buffer);
     }
 
-    const doc = await this.wordExtractor.extract(buffer);
+    const wordExtractor = await this.getWordExtractor();
+    const doc = await wordExtractor.extract(buffer);
     const sections = [
       doc.getHeaders({ includeFooters: false }),
       doc.getBody(),
@@ -331,10 +402,10 @@ export class ParserService {
     };
   }
 
-  private parseSpreadsheet(
+  private async parseSpreadsheet(
     buffer: Buffer,
     format: 'xlsx' | 'xls'
-  ): { text: string; metadata: Record<string, string> } {
+  ): Promise<{ text: string; metadata: Record<string, string> }> {
     if (looksLikeEncryptedOleContainer(buffer)) {
       throw new Error('Encrypted spreadsheet container (password protected)');
     }
@@ -351,6 +422,7 @@ export class ParserService {
       throw new Error(`Invalid ${format.toUpperCase()} binary signature: corrupt or unsupported file`);
     }
 
+    const XLSX = await loadXlsx();
     const workbook = XLSX.read(buffer, {
       type: 'buffer',
       cellDates: true,
