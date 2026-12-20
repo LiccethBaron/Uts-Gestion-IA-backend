@@ -33,6 +33,7 @@ const normalizeDropboxPath = (folderPath: string, fileNameOrCustomPath: string):
 
 export class DocumentController {
   private static readonly FOLDERS_SYNC_TTL_MS = 3 * 60 * 1000; // 3 minutos
+  private static readonly INLINE_INDEX_WAIT_MS = 5000; // Espera máxima inline antes de continuar en segundo plano
   private readonly dropboxService: DropboxService;
   private readonly documentRepository: DocumentRepository;
   private readonly syncService: SyncService;
@@ -46,6 +47,53 @@ export class DocumentController {
     this.dropboxService = dropboxService;
     this.documentRepository = documentRepository;
     this.syncService = syncService;
+  }
+
+  /**
+   * Ejecuta la indexación/vectorización con una espera máxima acotada (`INLINE_INDEX_WAIT_MS`)
+   * para evitar que el frontend sufra timeout cuando un archivo es extenso o Gemini entra en
+   * espera por límite 429. Si excede el límite, responde de inmediato y continúa en segundo plano.
+   */
+  private async triggerIndexingWithBoundedWait(
+    documentoId: string,
+    options: {
+      buffer?: Buffer;
+      userId: string;
+      trigger: 'UPLOAD_CREATE' | 'UPLOAD_REPLACE';
+    }
+  ): Promise<{ result?: IndexDocumentResult; runningInBackground: boolean }> {
+    const safeBuffer = options.buffer ? Buffer.from(options.buffer) : undefined;
+    const indexingPromise: Promise<IndexDocumentResult | undefined> = this.syncService
+      .indexDocument(documentoId, {
+        buffer: safeBuffer,
+        userId: options.userId,
+        recordAudit: true,
+        trigger: options.trigger,
+      })
+      .catch((indexError: unknown) => {
+        console.error(
+          `Error inesperado al indexar documento (${options.trigger}, id=${documentoId}):`,
+          indexError
+        );
+        return undefined;
+      });
+
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<'TIMEOUT'>((resolve) => {
+      timeoutHandle = setTimeout(() => resolve('TIMEOUT'), DocumentController.INLINE_INDEX_WAIT_MS);
+    });
+
+    try {
+      const winner = await Promise.race([indexingPromise, timeoutPromise]);
+      if (winner === 'TIMEOUT') {
+        return { runningInBackground: true };
+      }
+      return { result: winner, runningInBackground: false };
+    } finally {
+      if (timeoutHandle !== undefined) {
+        clearTimeout(timeoutHandle);
+      }
+    }
   }
 
   private getParamId(req: Request): string {
@@ -785,31 +833,30 @@ export class DocumentController {
       );
 
       let indexacion: IndexDocumentResult | undefined;
+      let indexingInBackground = false;
       if (fileUpdated) {
-        try {
-          indexacion = await this.syncService.indexDocument(updated.id, {
-            buffer: req.file?.buffer,
-            userId,
-            recordAudit: true,
-            trigger: 'UPLOAD_REPLACE',
-          });
-        } catch (indexError: unknown) {
-          console.error(
-            'Error inesperado al indexar documento tras reemplazo de archivo:',
-            indexError
-          );
-        }
+        const indexStatus = await this.triggerIndexingWithBoundedWait(updated.id, {
+          buffer: req.file?.buffer,
+          userId,
+          trigger: 'UPLOAD_REPLACE',
+        });
+        indexacion = indexStatus.result;
+        indexingInBackground = indexStatus.runningInBackground;
       }
 
-      const finalDoc = fileUpdated
-        ? ((await this.documentRepository.findById(updated.id)) ?? updated)
-        : updated;
+      const finalDoc =
+        fileUpdated && !indexingInBackground
+          ? ((await this.documentRepository.findById(updated.id)) ?? updated)
+          : updated;
 
       res.status(200).json({
         success: true,
-        message: 'Metadatos actualizados correctamente',
+        message: indexingInBackground
+          ? 'Metadatos actualizados correctamente. La vectorización continúa en segundo plano.'
+          : 'Metadatos actualizados correctamente',
         data: finalDoc,
         ...(indexacion ? { indexacion } : {}),
+        ...(indexingInBackground ? { indexacionEnProceso: true } : {}),
       });
     } catch (error) {
       next(error);
@@ -904,26 +951,25 @@ export class DocumentController {
         userId
       );
 
-      // PDG-51: Disparar extracción y vectorización automática sin romper la respuesta ante DESCONOCIDO
-      let indexacion: IndexDocumentResult | undefined;
-      try {
-        indexacion = await this.syncService.indexDocument(newDoc.id, {
-          buffer: req.file?.buffer,
-          userId,
-          recordAudit: true,
-          trigger: 'UPLOAD_CREATE',
-        });
-      } catch (indexError: unknown) {
-        console.error('Error inesperado al indexar documento recién creado:', indexError);
-      }
+      // PDG-51: Disparar extracción y vectorización automática con espera acotada para evitar timeout en frontend
+      const indexStatus = await this.triggerIndexingWithBoundedWait(newDoc.id, {
+        buffer: req.file?.buffer,
+        userId,
+        trigger: 'UPLOAD_CREATE',
+      });
 
-      const finalDoc = (await this.documentRepository.findById(newDoc.id)) ?? newDoc;
+      const finalDoc = indexStatus.runningInBackground
+        ? newDoc
+        : ((await this.documentRepository.findById(newDoc.id)) ?? newDoc);
 
       res.status(201).json({
         success: true,
-        message: 'Documento creado y vinculado en Dropbox exitosamente',
+        message: indexStatus.runningInBackground
+          ? 'Documento creado y vinculado en Dropbox exitosamente. La vectorización continúa en segundo plano.'
+          : 'Documento creado y vinculado en Dropbox exitosamente',
         data: finalDoc,
-        ...(indexacion ? { indexacion } : {}),
+        ...(indexStatus.result ? { indexacion: indexStatus.result } : {}),
+        ...(indexStatus.runningInBackground ? { indexacionEnProceso: true } : {}),
       });
     } catch (error) {
       next(error);
