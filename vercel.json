@@ -2,7 +2,8 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "version": 2,
   "framework": null,
-  "buildCommand": "pnpm run prisma:generate",
+  "buildCommand": "pnpm run prisma:generate && mkdir -p dist && printf 'User-agent: *\\nDisallow: /\\n' > dist/robots.txt",
+  "outputDirectory": "dist",
   "functions": {
     "api/index.ts": {
       "maxDuration": 60
