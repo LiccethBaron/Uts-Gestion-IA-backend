@@ -1,5 +1,4 @@
 import { Prisma, type PrismaClient } from '@prisma/client';
-import { type SearchQueryDTO } from '../dtos/search.dto.js';
 import {
   type SearchFolderBreadcrumb,
   type SearchFolderItem,
@@ -955,33 +954,6 @@ export class VectorRepository {
       items,
       total: Number(countRows[0]?.total ?? 0),
     };
-  }
-
-  /**
-   * Método heredado de compatibilidad: delega a `searchSemanticDocuments` deduplicado.
-   */
-  public async searchSimilarDocuments(
-    queryVector: number[],
-    params: SearchQueryDTO,
-    similarityThreshold = env.SIMILARITY_THRESHOLD
-  ): Promise<RawDocumentVectorRow[]> {
-    const offset =
-      params.offset !== undefined ? params.offset : ((params.page ?? 1) - 1) * params.limit;
-    const { items } = await this.searchSemanticDocuments(
-      queryVector,
-      {
-        carpetaId: params.carpetaId,
-        includeSubfolders: params.includeSubfolders,
-        tipo: params.tipo,
-        formato: params.formato,
-        anio: params.anio,
-      },
-      similarityThreshold,
-      params.limit,
-      offset,
-      params.q
-    );
-    return items;
   }
 
   /**

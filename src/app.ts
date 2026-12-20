@@ -51,9 +51,13 @@ import {
 export const createApp = () => {
   const app = express();
 
-  // 1. Capa de Seguridad de Cabeceras (Helmet) y CORS (Imagen 3)
-  app.use(helmetMiddleware);
+  // Confiar en el proxy inverso (Vercel / Nginx) para X-Forwarded-For y express-rate-limit
+  app.set('trust proxy', 1);
+
+  // 1. CORS primero (incluyendo preflight OPTIONS en Express 5), luego Helmet y JSON parser
   app.use(corsMiddleware);
+  app.options('/{*splat}', corsMiddleware);
+  app.use(helmetMiddleware);
   app.use(express.json());
 
   // 2. Inyección de Dependencias
@@ -84,9 +88,14 @@ export const createApp = () => {
   const adminController = new AdminController(syncService, vectorRepo, aiService);
   const webhookController = new WebhookController(syncService);
 
-  // 4. Verificación de Salud
-  app.get('/api/health', (_req, res) => {
-    res.status(200).json({ status: 'ok', timestamp: new Date().toISOString() });
+  // 4. Verificación de Salud (raíz, /api y /api/health para monitoreo y despliegue en Vercel)
+  app.get(['/', '/api', '/api/health'], (_req, res) => {
+    res.status(200).json({
+      success: true,
+      status: 'ok',
+      service: 'uts-gestion-ia-backend',
+      timestamp: new Date().toISOString(),
+    });
   });
 
   // --- MÓDULO 1: BÚSQUEDA Y RECUPERACIÓN DOCUMENTAL (Público - Imágenes 1 y 5) ---
@@ -312,6 +321,15 @@ export const createApp = () => {
     requireRole('ADMINISTRADOR'),
     adminController.triggerSync
   );
+
+  // Manejo explícito de rutas no encontradas (con cabeceras CORS ya aplicadas)
+  app.use((req, res) => {
+    res.status(404).json({
+      success: false,
+      error: 'Ruta no encontrada',
+      path: req.originalUrl,
+    });
+  });
 
   // Middleware global de errores
   app.use(errorHandler);

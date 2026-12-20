@@ -3,7 +3,7 @@ import { VitePluginNode } from 'vite-plugin-node';
 
 export default defineConfig({
     server: {
-        port: 4000,
+        port: 4173,
     },
     plugins: [
         ...VitePluginNode({
