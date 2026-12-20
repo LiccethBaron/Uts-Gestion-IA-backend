@@ -6,8 +6,10 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "build": "tsc && vite build",
-    "preview": "vite preview",
+    "build": "prisma generate && tsc && vite build",
+    "postinstall": "prisma generate",
+    "start": "node dist/server.js",
+    "preview": "node dist/server.js",
     "prisma:generate": "prisma generate",
     "prisma:seed": "tsx prisma/seed.ts",
     "db:setup-vector": "tsx prisma/setup-pgvector.ts",
@@ -19,6 +21,7 @@
   "pnpm": {
     "onlyBuiltDependencies": [
       "esbuild",
+      "@prisma/client",
       "@prisma/engines",
       "prisma"
     ]

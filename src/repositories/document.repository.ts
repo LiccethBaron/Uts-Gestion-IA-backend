@@ -1,5 +1,4 @@
 import { type Prisma, type PrismaClient } from '@prisma/client';
-import { type UpdateDocumentMetadataDTO } from '../dtos/document.dto.js';
 import { type DropboxFolderMetadata } from '../services/dropbox.service.js';
 import { type ExtractionStatus } from '../types/document.types.js';
 import { AppError } from '../utils/appError.js';
@@ -580,51 +579,54 @@ export class DocumentRepository {
   }
 
   public async createWithAudit(data: CreateDocumentPersistenceInput, userId: string) {
-    return this.prisma.$transaction(async (tx) => {
-      const newDoc = await tx.documento.create({
-        data: {
-          carpetaId: data.carpetaId,
-          codigoDocumental: data.codigoDocumental ?? null,
-          dropboxFileId: data.dropboxFileId,
-          nombre: data.nombre,
-          descripcion: data.descripcion,
-          formato: data.formato,
-          tipo: data.tipo,
-          anio: data.anio,
-          rutaCompleta: data.rutaCompleta,
-          hashContenido: data.hashContenido,
-          fechaModificacionDropbox: data.fechaModificacionDropbox ?? new Date(),
-        },
-      });
+    return this.prisma.$transaction(
+      async (tx) => {
+        const newDoc = await tx.documento.create({
+          data: {
+            carpetaId: data.carpetaId,
+            codigoDocumental: data.codigoDocumental ?? null,
+            dropboxFileId: data.dropboxFileId,
+            nombre: data.nombre,
+            descripcion: data.descripcion,
+            formato: data.formato,
+            tipo: data.tipo,
+            anio: data.anio,
+            rutaCompleta: data.rutaCompleta,
+            hashContenido: data.hashContenido,
+            fechaModificacionDropbox: data.fechaModificacionDropbox ?? new Date(),
+          },
+        });
 
-      await tx.documentoLectura.create({
-        data: {
-          documentoId: newDoc.id,
-          estadoExtraccion: 'RECONOCIDO',
-          hashContenido: data.hashContenido,
-        },
-      });
+        await tx.documentoLectura.create({
+          data: {
+            documentoId: newDoc.id,
+            estadoExtraccion: 'RECONOCIDO',
+            hashContenido: data.hashContenido,
+          },
+        });
 
-      const fullDoc = await tx.documento.findUniqueOrThrow({
-        where: { id: newDoc.id },
-        include: {
-          carpeta: true,
-          documentosLectura: true,
-        },
-      });
+        const fullDoc = await tx.documento.findUniqueOrThrow({
+          where: { id: newDoc.id },
+          include: {
+            carpeta: true,
+            documentosLectura: true,
+          },
+        });
 
-      await tx.logUser.create({
-        data: {
-          documentoId: newDoc.id,
-          userId,
-          accion: 'CRUD_DOC',
-          entidad: 'DOCUMENTOS',
-          contenidoNuevo: toJsonSnapshot(fullDoc),
-        },
-      });
+        await tx.logUser.create({
+          data: {
+            documentoId: newDoc.id,
+            userId,
+            accion: 'CRUD_DOC',
+            entidad: 'DOCUMENTOS',
+            contenidoNuevo: toJsonSnapshot(fullDoc),
+          },
+        });
 
-      return fullDoc;
-    });
+        return fullDoc;
+      },
+      { maxWait: 5000, timeout: 15000 }
+    );
   }
 
   public async updateMetadataWithAudit(
@@ -634,66 +636,69 @@ export class DocumentRepository {
     userId: string,
     fileUpdated: boolean
   ) {
-    return this.prisma.$transaction(async (tx) => {
-      if (fileUpdated && data.hashContenido) {
-        const existingReading = await tx.documentoLectura.findFirst({
-          where: { documentoId: id },
+    return this.prisma.$transaction(
+      async (tx) => {
+        if (fileUpdated && data.hashContenido) {
+          const existingReading = await tx.documentoLectura.findFirst({
+            where: { documentoId: id },
+          });
+
+          if (existingReading) {
+            await tx.documentoLectura.updateMany({
+              where: { documentoId: id },
+              data: {
+                estadoExtraccion: 'RECONOCIDO',
+                hashContenido: data.hashContenido,
+                fechaCambio: new Date(),
+              },
+            });
+          } else {
+            await tx.documentoLectura.create({
+              data: {
+                documentoId: id,
+                estadoExtraccion: 'RECONOCIDO',
+                hashContenido: data.hashContenido,
+              },
+            });
+          }
+        }
+
+        const updated = await tx.documento.update({
+          where: { id },
+          data: {
+            carpetaId: data.carpetaId,
+            codigoDocumental: data.codigoDocumental,
+            nombre: data.nombre,
+            descripcion: data.descripcion,
+            tipo: data.tipo,
+            anio: data.anio,
+            formato: data.formato,
+            dropboxFileId: data.dropboxFileId,
+            rutaCompleta: data.rutaCompleta,
+            hashContenido: data.hashContenido,
+            fechaModificacionDropbox: data.fechaModificacionDropbox,
+          },
+          include: {
+            carpeta: true,
+            documentosLectura: true,
+          },
         });
 
-        if (existingReading) {
-          await tx.documentoLectura.updateMany({
-            where: { documentoId: id },
-            data: {
-              estadoExtraccion: 'RECONOCIDO',
-              hashContenido: data.hashContenido,
-              fechaCambio: new Date(),
-            },
-          });
-        } else {
-          await tx.documentoLectura.create({
-            data: {
-              documentoId: id,
-              estadoExtraccion: 'RECONOCIDO',
-              hashContenido: data.hashContenido,
-            },
-          });
-        }
-      }
+        await tx.logUser.create({
+          data: {
+            documentoId: id,
+            userId,
+            accion: 'CRUD_DOC',
+            entidad: 'METADATOS',
+            contenidoAnterior: toJsonSnapshot(previous),
+            contenidoNuevo: toJsonSnapshot(updated),
+          },
+        });
 
-      const updated = await tx.documento.update({
-        where: { id },
-        data: {
-          carpetaId: data.carpetaId,
-          codigoDocumental: data.codigoDocumental,
-          nombre: data.nombre,
-          descripcion: data.descripcion,
-          tipo: data.tipo,
-          anio: data.anio,
-          formato: data.formato,
-          dropboxFileId: data.dropboxFileId,
-          rutaCompleta: data.rutaCompleta,
-          hashContenido: data.hashContenido,
-          fechaModificacionDropbox: data.fechaModificacionDropbox,
-        },
-        include: {
-          carpeta: true,
-          documentosLectura: true,
-        },
-      });
-
-      await tx.logUser.create({
-        data: {
-          documentoId: id,
-          userId,
-          accion: 'CRUD_DOC',
-          entidad: 'METADATOS',
-          contenidoAnterior: toJsonSnapshot(previous),
-          contenidoNuevo: toJsonSnapshot(updated),
-        },
-      });
-
-      return updated;
-    });
+        return updated;
+      },
+      { maxWait: 5000, timeout: 15000 }
+    );
   }
 
   public async recordDownloadAudit(
@@ -708,19 +713,6 @@ export class DocumentRepository {
         accion: 'DESCARGA',
         entidad: 'DOCUMENTOS',
         contenidoNuevo: toJsonSnapshot(snapshot),
-      },
-    });
-  }
-
-  public async updateMetadata(id: string, data: UpdateDocumentMetadataDTO) {
-    return this.prisma.documento.update({
-      where: { id },
-      data: {
-        codigoDocumental: data.codigoDocumental,
-        nombre: data.nombre,
-        descripcion: data.descripcion,
-        tipo: data.tipo,
-        anio: data.anio,
       },
     });
   }
