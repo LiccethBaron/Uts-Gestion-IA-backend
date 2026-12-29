@@ -86,12 +86,20 @@ const looksLikeEncryptedOleContainer = (buffer: Buffer): boolean => {
   return buffer.includes(utf16Marker) || buffer.includes(asciiMarker);
 };
 
+const DECORATIVE_CELL_REGEX = /^[\s\-_=*~•·.,:;|/\\]+$/;
+
 const formatCellValue = (cell: unknown): string => {
   if (cell === null || cell === undefined) return '';
   if (cell instanceof Date) {
     return Number.isNaN(cell.getTime()) ? '' : cell.toISOString().slice(0, 10);
   }
-  if (typeof cell === 'string') return cell.trim();
+  if (typeof cell === 'string') {
+    const cleaned = cell.replace(/\s+/g, ' ').trim();
+    if (!cleaned || DECORATIVE_CELL_REGEX.test(cleaned)) {
+      return '';
+    }
+    return cleaned;
+  }
   if (typeof cell === 'number' || typeof cell === 'boolean') return String(cell);
   return '';
 };
@@ -432,6 +440,7 @@ export class ParserService {
 
     const sheetSections: string[] = [];
     let totalRows = 0;
+    let deduplicatedRows = 0;
 
     for (const sheetName of workbook.SheetNames) {
       const sheet = workbook.Sheets[sheetName];
@@ -444,12 +453,32 @@ export class ParserService {
       });
 
       const formattedRows: string[] = [];
+      const seenNormalizedRows = new Set<string>();
+
       for (const row of rows) {
         if (!Array.isArray(row)) continue;
-        const cells = row.map(formatCellValue).filter((value) => value.length > 0);
-        if (cells.length > 0) {
-          formattedRows.push(cells.join(' | '));
+        const rawCells = row.map(formatCellValue).filter((value) => value.length > 0);
+        if (rawCells.length === 0) continue;
+
+        // Compactar celdas idénticas consecutivas dentro de la misma fila (común en celdas combinadas de Excel)
+        const compactCells: string[] = [];
+        for (const cellText of rawCells) {
+          if (compactCells.length === 0 || compactCells[compactCells.length - 1] !== cellText) {
+            compactCells.push(cellText);
+          }
         }
+
+        const line = compactCells.join(' | ');
+        const normalizedKey = line.toLowerCase();
+
+        // Deduplicar filas idénticas dentro de la hoja (encabezados/pies repetidos en matrices de caracterización)
+        if (seenNormalizedRows.has(normalizedKey)) {
+          deduplicatedRows += 1;
+          continue;
+        }
+
+        seenNormalizedRows.add(normalizedKey);
+        formattedRows.push(line);
       }
 
       if (formattedRows.length > 0) {
@@ -464,6 +493,7 @@ export class ParserService {
         parser: 'xlsx',
         sheets: String(workbook.SheetNames.length),
         rows: String(totalRows),
+        deduplicatedRows: String(deduplicatedRows),
         sheetNames: workbook.SheetNames.join(', '),
         spreadsheetFormat: format,
       },

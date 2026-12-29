@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import express from 'express';
 import { env } from './config/env.js';
 import { prisma } from './config/database.js';
@@ -25,7 +26,11 @@ import { errorHandler } from './middlewares/errorHandler.middleware.js';
 import { createAuthenticateJWT, createOptionalAuthenticateJWT } from './middlewares/auth.middleware.js';
 import { requireRole } from './middlewares/rbac.middleware.js';
 import { auditQuery } from './middlewares/audit.middleware.js';
-import { publicApiRateLimiter, authRateLimiter } from './middlewares/rateLimit.middleware.js';
+import {
+  publicApiRateLimiter,
+  authRateLimiter,
+  automationRateLimiter,
+} from './middlewares/rateLimit.middleware.js';
 import { validateDropboxWebhook } from './middlewares/dropboxWebhook.middleware.js';
 import { uploadDocumentFile } from './middlewares/upload.middleware.js';
 
@@ -44,9 +49,22 @@ import {
   UpdateFolderSchema,
   AuditLogQuerySchema,
   DocumentIdParamSchema,
+  FolderIdParamSchema,
   ListDocumentsQuerySchema,
   DeleteDocumentQuerySchema,
 } from './dtos/document.dto.js';
+
+/**
+ * Comparación en tiempo constante (resistente a timing attacks) usando digest SHA-256 + timingSafeEqual (PDG-88).
+ */
+export const verifyConstantTimeSecret = (provided: string, expected: string): boolean => {
+  if (!provided || !expected) {
+    return false;
+  }
+  const providedDigest = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  const expectedDigest = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(providedDigest, expectedDigest);
+};
 
 export const createApp = () => {
   const app = express();
@@ -54,11 +72,18 @@ export const createApp = () => {
   // Confiar en el proxy inverso (Vercel / Nginx) para X-Forwarded-For y express-rate-limit
   app.set('trust proxy', 1);
 
-  // 1. CORS primero (incluyendo preflight OPTIONS en Express 5), luego Helmet y JSON parser
+  // 1. CORS primero (incluyendo preflight OPTIONS en Express 5), luego Helmet y JSON parser con tope explícito y captura de rawBody (PDG-87 / PDG-92)
   app.use(corsMiddleware);
   app.options('/{*splat}', corsMiddleware);
   app.use(helmetMiddleware);
-  app.use(express.json());
+  app.use(
+    express.json({
+      limit: '256kb',
+      verify: (req, _res, buf) => {
+        (req as express.Request).rawBody = Buffer.from(buf);
+      },
+    })
+  );
 
   // 2. Inyección de Dependencias
   const vectorRepo = new VectorRepository(prisma);
@@ -121,19 +146,26 @@ export const createApp = () => {
   app.get(
     '/api/documents/:id/download',
     publicApiRateLimiter,
+    validateRequest(DocumentIdParamSchema, 'params'),
     optionalAuthenticateJWT,
     documentController.downloadDocument
   );
 
   // Carpetas institucionales sincronizadas desde Dropbox
   app.get('/api/folders', publicApiRateLimiter, documentController.getFolders);
-  app.get('/api/folders/:id', publicApiRateLimiter, documentController.getFolderById);
+  app.get(
+    '/api/folders/:id',
+    publicApiRateLimiter,
+    validateRequest(FolderIdParamSchema, 'params'),
+    documentController.getFolderById
+  );
 
   // Archivos existentes en Dropbox dentro de una carpeta específica (para selector en UI Admin)
   app.get(
     '/api/folders/:id/dropbox-files',
     authenticateJWT,
     requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
+    validateRequest(FolderIdParamSchema, 'params'),
     documentController.getFolderDropboxFiles
   );
 
@@ -150,6 +182,7 @@ export const createApp = () => {
     '/api/folders/:id',
     authenticateJWT,
     requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
+    validateRequest(FolderIdParamSchema, 'params'),
     validateRequest(UpdateFolderSchema, 'body'),
     documentController.updateFolder
   );
@@ -158,25 +191,38 @@ export const createApp = () => {
     '/api/folders/:id',
     authenticateJWT,
     requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
+    validateRequest(FolderIdParamSchema, 'params'),
     documentController.deleteFolder
   );
 
-  // --- WEBHOOKS: NOTIFICACIONES AUTOMÁTICAS DE DROPBOX (Imagen 3) ---
+  // --- WEBHOOKS: NOTIFICACIONES AUTOMÁTICAS DE DROPBOX (PDG-87) ---
   app.all(
     '/api/webhooks/dropbox',
+    automationRateLimiter,
     validateDropboxWebhook,
     webhookController.handleDropboxWebhook
   );
 
-  // --- TAREAS EN SEGUNDO PLANO (pg_cron - Imágenes 2, 4 y 5) ---
-  // CU10 & CU11: Sincronización e Ingesta de pg_cron
-  app.post('/api/cron/sync', async (req, res, next) => {
+  // --- TAREAS EN SEGUNDO PLANO (pg_cron / Vercel Cron - PDG-88) ---
+  // CU10 & CU11: Sincronización e Ingesta programada (cerrada por defecto si no existe CRON_SECRET)
+  app.post('/api/cron/sync', automationRateLimiter, async (req, res, next) => {
     try {
-      const authKey = req.headers['x-cron-key'];
-      if (authKey !== env.CRON_SECRET) {
+      const configuredSecret = env.CRON_SECRET?.trim();
+      if (!configuredSecret) {
+        res.status(503).json({
+          success: false,
+          error: 'Sincronización programada no habilitada: CRON_SECRET no configurado',
+        });
+        return;
+      }
+
+      const rawHeader = req.headers['x-cron-key'];
+      const authKey = typeof rawHeader === 'string' ? rawHeader : '';
+      if (!verifyConstantTimeSecret(authKey, configuredSecret)) {
         res.status(401).json({ success: false, error: 'No autorizado para ejecutar tarea cron' });
         return;
       }
+
       const result = await syncService.executeSync();
       res.status(200).json({ success: true, data: result });
     } catch (err) {
@@ -232,11 +278,21 @@ export const createApp = () => {
     authController.updateUser
   );
 
+  // CU06 / PDG-86: Eliminación controlada de cuentas administrativas previamente desactivadas
+  app.delete(
+    '/api/admin/users/:id',
+    authenticateJWT,
+    requireRole('ADMINISTRADOR'),
+    validateRequest(UpdateUserParamsSchema, 'params'),
+    authController.deleteUser
+  );
+
   // CU07: Registrar / Modificar metadatos y reemplazar documento en Dropbox
   app.patch(
     '/api/documents/:id/metadata',
     authenticateJWT,
     requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
+    validateRequest(DocumentIdParamSchema, 'params'),
     uploadDocumentFile,
     validateRequest(UpdateDocumentMetadataSchema, 'body'),
     documentController.updateMetadata
@@ -318,7 +374,7 @@ export const createApp = () => {
   app.post(
     '/api/admin/sync',
     authenticateJWT,
-    requireRole('ADMINISTRADOR'),
+    requireRole('ADMINISTRADOR', 'SUBADMINISTRADOR'),
     adminController.triggerSync
   );
 

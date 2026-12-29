@@ -7,6 +7,7 @@ try {
 }
 
 const DEFAULT_JWT_SECRET = 'dev_jwt_secret_change_me_in_prod';
+const LEGACY_INSECURE_CRON_SECRET = 'uts_pg_cron_internal_secret_key_2026';
 
 const emptyToUndefined = (val: unknown): unknown => {
   if (typeof val === 'string' && val.trim() === '') {
@@ -38,10 +39,7 @@ const EnvSchema = z
         )
         .default('8h')
     ),
-    CRON_SECRET: z.preprocess(
-      emptyToUndefined,
-      z.string().default('uts_pg_cron_internal_secret_key_2026')
-    ),
+    CRON_SECRET: z.preprocess(emptyToUndefined, z.string().optional()),
     DROPBOX_CLIENT_ID: z.preprocess(emptyToUndefined, z.string().optional()),
     DROPBOX_CLIENT_SECRET: z.preprocess(emptyToUndefined, z.string().optional()),
     DROPBOX_REFRESH_TOKEN: z.preprocess(emptyToUndefined, z.string().optional()),
@@ -81,6 +79,19 @@ const EnvSchema = z
         path: ['JWT_SECRET'],
         message:
           'En producción JWT_SECRET debe ser distinto al valor por defecto y tener al menos 32 caracteres',
+      });
+    }
+
+    if (
+      val.NODE_ENV === 'production' &&
+      val.CRON_SECRET !== undefined &&
+      (val.CRON_SECRET === LEGACY_INSECURE_CRON_SECRET || val.CRON_SECRET.length < 32)
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['CRON_SECRET'],
+        message:
+          'En producción CRON_SECRET debe ser distinto al valor por defecto inseguro y tener al menos 32 caracteres',
       });
     }
   });

@@ -783,6 +783,104 @@ export class DocumentRepository {
   }
 
   /**
+   * Consulta los índices (`numeroChunk`) ya vectorizados para un documento (soporte reanudable).
+   */
+  public async getExistingVectorChunkIndices(documentoId: string): Promise<number[]> {
+    const rows = await this.prisma.documentoVector.findMany({
+      where: { documentoId },
+      select: { numeroChunk: true },
+      orderBy: { numeroChunk: 'asc' },
+    });
+    return rows.map((row) => row.numeroChunk);
+  }
+
+  /**
+   * Limpia los vectores previos de un documento y marca `documento_lectura` en `'REINDEXAR'`
+   * con el `hashContenido` actual antes de iniciar una vectorización incremental desde cero.
+   */
+  public async resetDocumentVectorsForReindex(
+    documentoId: string,
+    hashContenido: string
+  ): Promise<void> {
+    await this.prisma.$transaction(async (tx) => {
+      await tx.documentoVector.deleteMany({
+        where: { documentoId },
+      });
+
+      await upsertReadingStatusTx(tx, documentoId, 'REINDEXAR', hashContenido);
+    });
+  }
+
+  /**
+   * Persiste de forma idempotente un micro-lote de fragmentos en `documento_vector`
+   * (eliminando únicamente colisiones de los mismos `numeroChunk` dentro del lote).
+   */
+  public async persistDocumentVectorBatch(
+    documentoId: string,
+    chunks: DocumentVectorPersistenceChunk[],
+    expectedDimension: number
+  ): Promise<number> {
+    if (chunks.length === 0) {
+      return 0;
+    }
+
+    const preparedChunks = chunks.map((chunk) => {
+      if (!Number.isInteger(chunk.numeroChunk) || chunk.numeroChunk < 0) {
+        throw new AppError('numeroChunk debe ser un entero no negativo', 400);
+      }
+
+      return {
+        numeroChunk: chunk.numeroChunk,
+        fragmentoTexto: chunk.fragmentoTexto,
+        vectorLiteral: formatPgVectorLiteral(chunk.embedding, expectedDimension),
+      };
+    });
+
+    const chunkNumbers = preparedChunks.map((item) => item.numeroChunk);
+
+    return this.prisma.$transaction(
+      async (tx) => {
+        await tx.documentoVector.deleteMany({
+          where: {
+            documentoId,
+            numeroChunk: { in: chunkNumbers },
+          },
+        });
+
+        let insertedCount = 0;
+        for (const item of preparedChunks) {
+          const affected = await tx.$executeRaw`
+            INSERT INTO documento_vector (documento_id, numero_chunk, fragmento_texto, embedding)
+            VALUES (
+              ${documentoId}::uuid,
+              ${item.numeroChunk},
+              ${item.fragmentoTexto},
+              ${item.vectorLiteral}::vector
+            );
+          `;
+          insertedCount += Number(affected);
+        }
+
+        return insertedCount;
+      },
+      { timeout: 25000 }
+    );
+  }
+
+  /**
+   * Actualiza el estado de extracción en `documento_lectura` (ej. 'VECTORIZADO' o 'REINDEXAR').
+   */
+  public async updateDocumentReadingStatus(
+    documentoId: string,
+    estadoExtraccion: ExtractionStatus,
+    hashContenido: string
+  ): Promise<void> {
+    await this.prisma.$transaction(async (tx) => {
+      await upsertReadingStatusTx(tx, documentoId, estadoExtraccion, hashContenido);
+    });
+  }
+
+  /**
    * PDG-22: Dentro de una transacción segura elimina los vectores previos del documento,
    * inserta los nuevos fragmentos en `documento_vector` con cast `::vector`
    * y registra el estado `'VECTORIZADO'` en `documento_lectura`.

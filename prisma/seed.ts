@@ -1,7 +1,14 @@
 import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcryptjs';
 
+try {
+  process.loadEnvFile();
+} catch {
+  // Permite continuar cuando las variables de entorno ya están inyectadas en el sistema
+}
+
 const prisma = new PrismaClient();
+const BCRYPT_SALT_ROUNDS = 12;
 
 async function main() {
   console.log('🌱 Iniciando carga de datos semilla (seed)...');
@@ -20,29 +27,43 @@ async function main() {
     update: {},
     create: {
       nombre: 'SUBADMINISTRADOR',
-      descripcion: 'Gestión de registros documentales y consulta de métricas',
+      descripcion: 'Gestión documental, carpetas, reindexación, métricas y auditoría (sin acceso a usuarios)',
     },
   });
 
   console.log('✅ Roles asegurados:', rolAdmin.nombre, rolSubadmin.nombre);
 
   const ADMIN_DEFAULT_ID = 'c56a4180-65aa-42ec-a945-5fd21dec0538';
-  const adminEmail = 'admin@correo.uts.edu.co';
-  const adminPasswordHash = await bcrypt.hash('Admin123*', 12);
-  const adminUser = await prisma.usuario.upsert({
+  const adminEmail = (process.env.SEED_ADMIN_EMAIL ?? 'admin@correo.uts.edu.co').trim().toLowerCase();
+  const existingAdmin = await prisma.usuario.findUnique({
     where: { email: adminEmail },
-    update: { passwordHash: adminPasswordHash },
-    create: {
-      id: ADMIN_DEFAULT_ID,
-      rolId: rolAdmin.id,
-      nombreCompleto: 'Administrador General UTS',
-      email: adminEmail,
-      passwordHash: adminPasswordHash, // bcrypt con factor de coste 12
-      estadoActivo: true,
-    },
+    select: { id: true, email: true },
   });
 
-  console.log('✅ Usuario Administrador inicial:', adminUser.email);
+  if (existingAdmin) {
+    console.log('✅ Usuario Administrador ya existente (se conserva contraseña actual):', existingAdmin.email);
+  } else {
+    const seedPassword = process.env.SEED_ADMIN_PASSWORD?.trim();
+    if (!seedPassword || seedPassword.length < 8) {
+      throw new Error(
+        'Para crear el administrador inicial debes definir SEED_ADMIN_PASSWORD (mínimo 8 caracteres) en el entorno o archivo .env.'
+      );
+    }
+
+    const adminPasswordHash = await bcrypt.hash(seedPassword, BCRYPT_SALT_ROUNDS);
+    const adminUser = await prisma.usuario.create({
+      data: {
+        id: ADMIN_DEFAULT_ID,
+        rolId: rolAdmin.id,
+        nombreCompleto: 'Administrador General UTS',
+        email: adminEmail,
+        passwordHash: adminPasswordHash, // bcrypt con factor de coste 12
+        estadoActivo: true,
+      },
+    });
+
+    console.log('✅ Usuario Administrador inicial creado:', adminUser.email);
+  }
 
   const carpetaRaiz = await prisma.carpeta.upsert({
     where: { dropboxId: 'id:UzVRN1oRKbMAAAAAAAAABw' },

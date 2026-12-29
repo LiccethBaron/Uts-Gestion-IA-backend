@@ -3,8 +3,21 @@ import { z } from 'zod';
 const emptyToUndefined = (value: unknown): unknown =>
   typeof value === 'string' && value.trim() === '' ? undefined : value;
 
-const optionalTrimmedString = (minLength: number, message: string) =>
-  z.preprocess(emptyToUndefined, z.string().trim().min(minLength, message).optional());
+const optionalTrimmedString = (
+  minLength: number,
+  minMessage: string,
+  maxLength?: number,
+  maxMessage?: string
+) => {
+  let schema = z.string().trim().min(minLength, minMessage);
+  if (maxLength !== undefined) {
+    schema = schema.max(
+      maxLength,
+      maxMessage ?? `El campo no puede superar los ${maxLength} caracteres`
+    );
+  }
+  return z.preprocess(emptyToUndefined, schema.optional());
+};
 
 const optionalLowercaseFormatEnum = z.preprocess((value: unknown) => {
   if (typeof value !== 'string') return value;
@@ -31,14 +44,24 @@ const optionalBooleanFlag = z.preprocess((value: unknown) => {
 
 export const SearchQuerySchema = z
   .object({
-    q: optionalTrimmedString(2, 'La consulta debe tener al menos 2 caracteres'),
+    q: optionalTrimmedString(
+      2,
+      'La consulta debe tener al menos 2 caracteres',
+      300,
+      'La consulta no puede superar los 300 caracteres'
+    ),
     modo: optionalSearchModeEnum,
     carpetaId: z.preprocess(
       emptyToUndefined,
       z.string().uuid('ID de carpeta inválido').optional()
     ),
     includeSubfolders: optionalBooleanFlag,
-    tipo: optionalTrimmedString(1, 'El tipo documental no puede estar vacío'),
+    tipo: optionalTrimmedString(
+      1,
+      'El tipo documental no puede estar vacío',
+      100,
+      'El tipo documental no puede superar los 100 caracteres'
+    ),
     formato: optionalLowercaseFormatEnum,
     anio: z.preprocess(
       emptyToUndefined,
