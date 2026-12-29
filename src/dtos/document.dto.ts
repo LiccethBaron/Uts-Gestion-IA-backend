@@ -158,6 +158,15 @@ export const DocumentIdParamSchema = z.object({
 export type DocumentIdParamDTO = z.infer<typeof DocumentIdParamSchema>;
 
 /**
+ * Esquema para validar parámetro `:id` UUID en rutas de carpetas
+ */
+export const FolderIdParamSchema = z.object({
+  id: z.string().uuid('Identificador de carpeta inválido (debe ser UUID)'),
+});
+
+export type FolderIdParamDTO = z.infer<typeof FolderIdParamSchema>;
+
+/**
  * Esquema para PDG-45: Listar documentos administrativos con búsqueda, filtros y paginación
  */
 export const ListDocumentsQuerySchema = z.object({

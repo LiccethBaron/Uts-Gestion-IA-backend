@@ -10,23 +10,13 @@ export const validateRequest = (schema: ZodType, part: RequestPart = 'body') => 
       if (part === 'body') {
         req.body = parsed;
       } else {
-        // Express 5: req.query / req.params son getters de solo lectura
+        // Express 5: req.query y req.params son getters de solo lectura
         Object.defineProperty(req, part, {
           value: parsed,
           writable: true,
           configurable: true,
           enumerable: true,
         });
-      }
-      if (part === 'query') {
-        Object.defineProperty(req, 'query', {
-          value: parsed,
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-      } else {
-        req[part] = parsed;
       }
       next();
     } catch (error) {

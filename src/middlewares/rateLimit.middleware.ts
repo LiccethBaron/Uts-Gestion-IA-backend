@@ -17,16 +17,31 @@ export const publicApiRateLimiter = rateLimit({
 
 /**
  * Limitador estricto para intentos de autenticación administrativa
- * (Prevención de ataques de fuerza bruta)
+ * (Prevención de ataques de fuerza bruta sin penalizar logins válidos bajo NAT institucional)
  */
 export const authRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutos
   max: 10, // Máximo 10 intentos fallidos
+  skipSuccessfulRequests: true,
   standardHeaders: true,
   legacyHeaders: false,
   message: {
     success: false,
     error: 'Demasiados intentos de inicio de sesión. Por motivos de seguridad, tu acceso temporal ha sido bloqueado.',
+  },
+});
+
+/**
+ * Limitador para endpoints de automatización interna (webhooks y sincronización cron)
+ */
+export const automationRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutos
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    error: 'Se ha excedido el límite de solicitudes de sincronización automática.',
   },
 });
 

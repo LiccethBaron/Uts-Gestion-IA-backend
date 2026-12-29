@@ -34,6 +34,59 @@ const ensureLeadingSlash = (targetPath: string): string => {
   return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
 };
 
+/**
+ * Valida y normaliza una ruta de Dropbox asegurando confinamiento estricto dentro de `rootPath`.
+ * Bloquea path traversal (`..`, `.`), barras invertidas, caracteres de control y rutas fuera del repositorio oficial (A-02).
+ */
+export const resolveSafeDropboxPath = (
+  rootPath: string,
+  targetPath: string,
+  options?: { allowRoot?: boolean }
+): string => {
+  if (!targetPath || !targetPath.trim()) {
+    throw new AppError('La ruta en el repositorio documental es obligatoria', 400);
+  }
+
+  const raw = targetPath.trim();
+  if (/[\u0000-\u001f\u007f]/.test(raw) || raw.includes('\\')) {
+    throw new AppError('Ruta inválida: contiene caracteres no permitidos', 400);
+  }
+
+  const normalizedRoot = ensureLeadingSlash(rootPath).replace(/\/+$/, '');
+  const normalizedTarget = ensureLeadingSlash(raw).replace(/\/+$/, '');
+
+  if (!normalizedTarget || normalizedTarget === '/') {
+    throw new AppError('Operación bloqueada: no está permitido operar sobre la raíz de Dropbox', 400);
+  }
+
+  const segments = normalizedTarget.split('/').slice(1);
+  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+    throw new AppError('Ruta inválida: contiene segmentos de navegación no permitidos', 400);
+  }
+
+  const targetLower = normalizedTarget.toLowerCase();
+  const rootLower = normalizedRoot.toLowerCase();
+
+  if (targetLower === rootLower) {
+    if (options?.allowRoot) {
+      return normalizedTarget;
+    }
+    throw new AppError(
+      'Operación bloqueada: no está permitido modificar ni eliminar la carpeta raíz institucional',
+      400
+    );
+  }
+
+  if (!targetLower.startsWith(`${rootLower}/`)) {
+    throw new AppError(
+      'Operación bloqueada: la ruta solicitada está fuera de la carpeta institucional autorizada',
+      400
+    );
+  }
+
+  return normalizedTarget;
+};
+
 const encodeDropboxApiArg = (payload: Record<string, unknown>): string =>
   JSON.stringify(payload).replace(/[\u007f-\uffff]/g, (char) => {
     return `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`;
@@ -61,6 +114,22 @@ export class DropboxService {
 
   constructor() {
     this.folderPath = ensureLeadingSlash(env.DROPBOX_FOLDER_PATH);
+  }
+
+  /**
+   * Registra en logs internos el error crudo de Dropbox y lanza un AppError 502 genérico
+   * sin filtrar payloads, rutas ni detalles internos al cliente (PDG-92).
+   */
+  private throwSanitizedDropboxError(
+    operation: string,
+    httpStatus: number,
+    rawErrorText: string,
+    clientMessage: string
+  ): never {
+    const truncatedDetail =
+      rawErrorText.length > 500 ? `${rawErrorText.slice(0, 500)}...[truncado]` : rawErrorText;
+    console.error(`[DROPBOX_API_ERROR][${operation}] HTTP ${httpStatus}:`, truncatedDetail);
+    throw new AppError(clientMessage, 502);
   }
 
   /**
@@ -123,7 +192,12 @@ export class DropboxService {
 
     if (!response.ok) {
       const errorText = await response.text();
-      throw new AppError(`Error listando directorio en Dropbox: ${errorText}`, 502);
+      this.throwSanitizedDropboxError(
+        'files/list_folder',
+        response.status,
+        errorText,
+        'No fue posible consultar el listado de archivos en el repositorio documental.'
+      );
     }
 
     let page = (await response.json()) as {
@@ -145,7 +219,12 @@ export class DropboxService {
 
       if (!response.ok) {
         const errorText = await response.text();
-        throw new AppError(`Error continuando listado en Dropbox: ${errorText}`, 502);
+        this.throwSanitizedDropboxError(
+          'files/list_folder/continue',
+          response.status,
+          errorText,
+          'No fue posible completar la consulta del repositorio documental.'
+        );
       }
 
       page = (await response.json()) as {
@@ -173,7 +252,9 @@ export class DropboxService {
       throw new AppError('Credenciales de Dropbox no configuradas para crear carpetas', 500);
     }
 
-    const normalizedPath = ensureLeadingSlash(targetPath).replace(/\/+$/, '');
+    const normalizedPath = resolveSafeDropboxPath(this.folderPath, targetPath, {
+      allowRoot: false,
+    });
     const response = await fetch('https://api.dropboxapi.com/2/files/create_folder_v2', {
       method: 'POST',
       headers: {
@@ -207,7 +288,12 @@ export class DropboxService {
           };
         }
       }
-      throw new AppError(`Error al crear carpeta en Dropbox: ${errorText}`, 502);
+      this.throwSanitizedDropboxError(
+        'files/create_folder_v2',
+        response.status,
+        errorText,
+        'No fue posible crear la carpeta en el repositorio documental.'
+      );
     }
 
     const payload = (await response.json()) as { metadata?: DropboxRawEntry } & DropboxRawEntry;
@@ -232,8 +318,12 @@ export class DropboxService {
       throw new AppError('Credenciales de Dropbox no configuradas para editar carpetas', 500);
     }
 
-    const normalizedFrom = ensureLeadingSlash(fromPath).replace(/\/+$/, '');
-    const normalizedTo = ensureLeadingSlash(toPath).replace(/\/+$/, '');
+    const normalizedFrom = resolveSafeDropboxPath(this.folderPath, fromPath, {
+      allowRoot: false,
+    });
+    const normalizedTo = resolveSafeDropboxPath(this.folderPath, toPath, {
+      allowRoot: false,
+    });
 
     const response = await fetch('https://api.dropboxapi.com/2/files/move_v2', {
       method: 'POST',
@@ -260,7 +350,12 @@ export class DropboxService {
           409
         );
       }
-      throw new AppError(`Error al renombrar o mover carpeta en Dropbox: ${errorText}`, 502);
+      this.throwSanitizedDropboxError(
+        'files/move_v2',
+        response.status,
+        errorText,
+        'No fue posible renombrar o mover la carpeta en el repositorio documental.'
+      );
     }
 
     const payload = (await response.json()) as { metadata?: DropboxRawEntry } & DropboxRawEntry;
@@ -320,7 +415,7 @@ export class DropboxService {
     folderPath: string,
     recursive = false
   ): Promise<DropboxFileMetadata[]> {
-    const basePath = ensureLeadingSlash(folderPath).replace(/\/+$/, '');
+    const basePath = resolveSafeDropboxPath(this.folderPath, folderPath, { allowRoot: true });
     const token = await this.getValidAccessToken();
     if (!token) {
       return [];
@@ -346,7 +441,9 @@ export class DropboxService {
       throw new AppError('Credenciales de Dropbox no configuradas para consultar metadatos', 500);
     }
 
-    const normalizedPath = ensureLeadingSlash(targetPath);
+    const normalizedPath = resolveSafeDropboxPath(this.folderPath, targetPath, {
+      allowRoot: false,
+    });
     const response = await fetch('https://api.dropboxapi.com/2/files/get_metadata', {
       method: 'POST',
       headers: {
@@ -363,11 +460,16 @@ export class DropboxService {
       const errorText = await response.text();
       if (response.status === 409 && errorText.includes('not_found')) {
         throw new AppError(
-          `No se encontró ningún archivo en Dropbox en la ruta especificada: ${normalizedPath}`,
+          'No se encontró ningún archivo en el repositorio documental en la ruta especificada',
           404
         );
       }
-      throw new AppError(`Error consultando metadatos en Dropbox: ${errorText}`, 502);
+      this.throwSanitizedDropboxError(
+        'files/get_metadata',
+        response.status,
+        errorText,
+        'No fue posible consultar los metadatos del archivo en el repositorio documental.'
+      );
     }
 
     const data = (await response.json()) as DropboxRawEntry;
@@ -418,7 +520,9 @@ export class DropboxService {
       throw new AppError('Credenciales de Dropbox no configuradas para subir archivos', 500);
     }
 
-    const normalizedPath = ensureLeadingSlash(targetPath);
+    const normalizedPath = resolveSafeDropboxPath(this.folderPath, targetPath, {
+      allowRoot: false,
+    });
     const response = await fetch('https://content.dropboxapi.com/2/files/upload', {
       method: 'POST',
       headers: {
@@ -437,7 +541,12 @@ export class DropboxService {
 
     if (!response.ok) {
       const errorText = await response.text();
-      throw new AppError(`Error al subir archivo a Dropbox: ${errorText}`, 502);
+      this.throwSanitizedDropboxError(
+        'files/upload',
+        response.status,
+        errorText,
+        'No fue posible subir el archivo al repositorio documental.'
+      );
     }
 
     const data = (await response.json()) as DropboxRawEntry;
@@ -445,8 +554,9 @@ export class DropboxService {
   }
 
   /**
-   * Elimina físicamente un archivo de Dropbox mediante `files/delete_v2`.
-   * Incluye salvaguardas para bloquear borrados sobre la raíz o rutas fuera de `DROPBOX_FOLDER_PATH`.
+   * Elimina físicamente un archivo o carpeta de Dropbox mediante `files/delete_v2`.
+   * Incluye salvaguardas estrictas para bloquear borrados sobre la raíz o fuera de `DROPBOX_FOLDER_PATH`,
+   * resolviendo previamente la ruta real incluso cuando se recibe un `id:` de Dropbox (A-02).
    * Ignora de forma segura `not_found` (409) si el archivo ya había sido borrado.
    */
   public async deleteFile(dropboxFileIdOrPath: string): Promise<void> {
@@ -456,35 +566,53 @@ export class DropboxService {
 
     const target = dropboxFileIdOrPath.trim();
     const isDropboxId = target.startsWith('id:');
-    const normalizedRoot = this.folderPath.replace(/\/+$/, '');
-    let deleteTarget = target;
-
-    if (!isDropboxId) {
-      const normalizedTarget = ensureLeadingSlash(target).replace(/\/+$/, '');
-      if (normalizedTarget === '' || normalizedTarget === '/') {
-        throw new AppError('No está permitido eliminar la raíz de Dropbox', 400);
-      }
-      if (normalizedTarget.split('/').includes('..')) {
-        throw new AppError('Ruta inválida para eliminación en Dropbox', 400);
-      }
-      if (normalizedTarget.toLowerCase() === normalizedRoot.toLowerCase()) {
-        throw new AppError(
-          'No está permitido eliminar la carpeta raíz institucional en Dropbox',
-          400
-        );
-      }
-      if (!normalizedTarget.toLowerCase().startsWith(`${normalizedRoot.toLowerCase()}/`)) {
-        throw new AppError(
-          `Operación bloqueada: la ruta "${normalizedTarget}" está fuera del repositorio institucional (${normalizedRoot})`,
-          400
-        );
-      }
-      deleteTarget = normalizedTarget;
-    }
 
     const token = await this.getValidAccessToken();
     if (!token) {
       throw new AppError('Credenciales de Dropbox no configuradas para eliminar archivos', 500);
+    }
+
+    let deleteTarget: string;
+
+    if (isDropboxId) {
+      // Resolver ruta canónica del ID antes de borrar para asegurar confinamiento dentro de DROPBOX_FOLDER_PATH
+      const metaRes = await fetch('https://api.dropboxapi.com/2/files/get_metadata', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ path: target, include_deleted: false }),
+      });
+
+      if (!metaRes.ok) {
+        const metaErrText = await metaRes.text();
+        if (metaRes.status === 409 && metaErrText.includes('not_found')) {
+          console.warn(
+            `El recurso en Dropbox (${target}) ya no existía al intentar eliminarlo.`
+          );
+          return;
+        }
+        this.throwSanitizedDropboxError(
+          'files/get_metadata(pre-delete)',
+          metaRes.status,
+          metaErrText,
+          'No fue posible validar la ubicación del recurso antes de eliminarlo.'
+        );
+      }
+
+      const meta = (await metaRes.json()) as DropboxRawEntry;
+      const resolvedPath = meta.path_display ?? meta.path_lower;
+      if (!resolvedPath) {
+        throw new AppError(
+          'Operación bloqueada: no se pudo verificar la ruta institucional del recurso en Dropbox',
+          400
+        );
+      }
+
+      deleteTarget = resolveSafeDropboxPath(this.folderPath, resolvedPath, { allowRoot: false });
+    } else {
+      deleteTarget = resolveSafeDropboxPath(this.folderPath, target, { allowRoot: false });
     }
 
     const response = await fetch('https://api.dropboxapi.com/2/files/delete_v2', {
@@ -504,7 +632,12 @@ export class DropboxService {
         );
         return;
       }
-      throw new AppError(`Error al eliminar archivo en Dropbox: ${errorText}`, 502);
+      this.throwSanitizedDropboxError(
+        'files/delete_v2',
+        response.status,
+        errorText,
+        'No fue posible eliminar el recurso en el repositorio documental.'
+      );
     }
   }
 
@@ -531,7 +664,12 @@ export class DropboxService {
 
     if (!response.ok) {
       const errorText = await response.text();
-      throw new AppError(`Error descargando archivo desde Dropbox: ${errorText}`, 502);
+      this.throwSanitizedDropboxError(
+        'files/download',
+        response.status,
+        errorText,
+        'No fue posible descargar el archivo desde el repositorio documental.'
+      );
     }
 
     return Buffer.from(await response.arrayBuffer());
@@ -563,7 +701,12 @@ export class DropboxService {
 
     if (!response.ok) {
       const errorText = await response.text();
-      throw new AppError(`Error generando enlace temporal en Dropbox: ${errorText}`, 502);
+      this.throwSanitizedDropboxError(
+        'files/get_temporary_link',
+        response.status,
+        errorText,
+        'No fue posible generar el enlace temporal de descarga.'
+      );
     }
 
     const data = (await response.json()) as { link: string };

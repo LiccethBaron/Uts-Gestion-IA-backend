@@ -3,7 +3,7 @@ import path from 'path';
 import { type Request, type Response, type NextFunction } from 'express';
 import { env } from '../config/env.js';
 import { AppError } from '../utils/appError.js';
-import { type DropboxService } from '../services/dropbox.service.js';
+import { resolveSafeDropboxPath, type DropboxService } from '../services/dropbox.service.js';
 import { type DocumentRepository } from '../repositories/document.repository.js';
 import { type IndexDocumentResult, type SyncService } from '../services/sync.service.js';
 import {
@@ -24,16 +24,16 @@ const isDocumentFormat = (ext: string): ext is DocumentFormat =>
 
 const normalizeDropboxPath = (folderPath: string, fileNameOrCustomPath: string): string => {
   const trimmed = fileNameOrCustomPath.trim();
-  if (trimmed.startsWith('/')) {
-    return trimmed;
-  }
   const cleanFolder = folderPath.replace(/\/+$/, '');
-  return `${cleanFolder}/${trimmed}`;
+  const candidate = trimmed.startsWith('/') ? trimmed : `${cleanFolder}/${trimmed}`;
+  return resolveSafeDropboxPath(env.DROPBOX_FOLDER_PATH, candidate, { allowRoot: false });
 };
 
 export class DocumentController {
   private static readonly FOLDERS_SYNC_TTL_MS = 3 * 60 * 1000; // 3 minutos
-  private static readonly INLINE_INDEX_WAIT_MS = 5000; // Espera máxima inline antes de continuar en segundo plano
+  private static readonly INLINE_INDEX_WAIT_MS = 5000; // Local: espera máxima inline antes de pasar a segundo plano
+  private static readonly VERCEL_CREATE_INDEX_BUDGET_MS = 18000; // Vercel: presupuesto acotado al crear/reemplazar
+  private static readonly VERCEL_REINDEX_BUDGET_MS = 42000; // Vercel: presupuesto seguro en /reindex (< 60 s)
   private readonly dropboxService: DropboxService;
   private readonly documentRepository: DocumentRepository;
   private readonly syncService: SyncService;
@@ -50,9 +50,11 @@ export class DocumentController {
   }
 
   /**
-   * Ejecuta la indexación/vectorización con una espera máxima acotada (`INLINE_INDEX_WAIT_MS`)
-   * para evitar que el frontend sufra timeout cuando un archivo es extenso o Gemini entra en
-   * espera por límite 429. Si excede el límite, responde de inmediato y continúa en segundo plano.
+   * Ejecuta la indexación/vectorización con comportamiento seguro según el runtime:
+   * - En Vercel Serverless: usa presupuesto de tiempo acotado (`VERCEL_CREATE_INDEX_BUDGET_MS`)
+   *   antes de responder (evitando que Vercel congele tareas en segundo plano) y guarda avance parcial
+   *   reanudable en estado `REINDEXAR` si el archivo golpea cuota 429 o el presupuesto.
+   * - En servidor local: espera `INLINE_INDEX_WAIT_MS` y continúa en segundo plano si toma más tiempo.
    */
   private async triggerIndexingWithBoundedWait(
     documentoId: string,
@@ -63,6 +65,26 @@ export class DocumentController {
     }
   ): Promise<{ result?: IndexDocumentResult; runningInBackground: boolean }> {
     const safeBuffer = options.buffer ? Buffer.from(options.buffer) : undefined;
+
+    if (process.env.VERCEL) {
+      try {
+        const result = await this.syncService.indexDocument(documentoId, {
+          buffer: safeBuffer,
+          userId: options.userId,
+          recordAudit: true,
+          trigger: options.trigger,
+          timeBudgetMs: DocumentController.VERCEL_CREATE_INDEX_BUDGET_MS,
+        });
+        return { result, runningInBackground: false };
+      } catch (indexError: unknown) {
+        console.error(
+          `Error inesperado al indexar documento en Vercel (${options.trigger}, id=${documentoId}):`,
+          indexError
+        );
+        return { runningInBackground: false };
+      }
+    }
+
     const indexingPromise: Promise<IndexDocumentResult | undefined> = this.syncService
       .indexDocument(documentoId, {
         buffer: safeBuffer,
@@ -534,7 +556,7 @@ export class DocumentController {
   };
 
   /**
-   * CU03 / PDG-46: Previsualizar metadatos y vigencia del documento
+   * CU03 / PDG-46: Previsualizar metadatos y vigencia del documento (proyección pública segura)
    */
   public getPreview = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
@@ -545,9 +567,39 @@ export class DocumentController {
         throw new AppError('Documento no encontrado o no disponible', 404);
       }
 
+      const publicPreview = {
+        id: doc.id,
+        carpetaId: doc.carpetaId,
+        codigoDocumental: doc.codigoDocumental,
+        nombre: doc.nombre,
+        descripcion: doc.descripcion,
+        formato: doc.formato,
+        tipo: doc.tipo,
+        anio: doc.anio,
+        rutaCompleta: doc.rutaCompleta,
+        fechaModificacionDropbox: doc.fechaModificacionDropbox,
+        createdAt: doc.createdAt,
+        updatedAt: doc.updatedAt,
+        carpeta: doc.carpeta
+          ? {
+              id: doc.carpeta.id,
+              carpetaPadreId: doc.carpeta.carpetaPadreId,
+              nombre: doc.carpeta.nombre,
+              rutaCompleta: doc.carpeta.rutaCompleta,
+            }
+          : null,
+        documentosLectura: doc.documentosLectura.map((lectura) => ({
+          id: lectura.id,
+          estadoExtraccion: lectura.estadoExtraccion,
+          fechaCambio: lectura.fechaCambio,
+          fechaCreacion: lectura.fechaCreacion,
+        })),
+        _count: doc._count,
+      };
+
       res.status(200).json({
         success: true,
-        data: doc,
+        data: publicPreview,
       });
     } catch (error) {
       next(error);
@@ -794,8 +846,11 @@ export class DocumentController {
         (data.dropboxFileId && data.dropboxFileId !== previous.dropboxFileId) ||
         (data.rutaCompleta && data.rutaCompleta.toLowerCase() !== previous.rutaCompleta.toLowerCase())
       ) {
+        if (data.rutaCompleta) {
+          nextRutaCompleta = normalizeDropboxPath(targetFolder.rutaCompleta, data.rutaCompleta);
+        }
         fileUpdated = true;
-        oldDropboxPathToDelete = previous.dropboxFileId;
+        oldDropboxPathToDelete = previous.rutaCompleta || previous.dropboxFileId;
       }
 
       if (nextDropboxFileId && nextDropboxFileId !== previous.dropboxFileId) {
@@ -809,7 +864,14 @@ export class DocumentController {
       }
 
       if (oldDropboxPathToDelete) {
-        await this.dropboxService.deleteFile(oldDropboxPathToDelete);
+        // Salvaguarda anti-borrado compartido antes de eliminar versión reemplazada en Dropbox (A-02)
+        const sharedRefs = await this.documentRepository.countOtherDocumentsByRutaCompleta(
+          previous.rutaCompleta,
+          id
+        );
+        if (sharedRefs === 0) {
+          await this.dropboxService.deleteFile(oldDropboxPathToDelete);
+        }
       }
 
       const updated = await this.documentRepository.updateMetadataWithAudit(
@@ -853,7 +915,9 @@ export class DocumentController {
         success: true,
         message: indexingInBackground
           ? 'Metadatos actualizados correctamente. La vectorización continúa en segundo plano.'
-          : 'Metadatos actualizados correctamente',
+          : indexacion?.estadoExtraccion === 'REINDEXAR'
+            ? `Metadatos actualizados correctamente. ${indexacion.mensajeError ?? 'Vectorización parcial guardada; pulsa Reindexar para completar.'}`
+            : 'Metadatos actualizados correctamente',
         data: finalDoc,
         ...(indexacion ? { indexacion } : {}),
         ...(indexingInBackground ? { indexacionEnProceso: true } : {}),
@@ -966,7 +1030,9 @@ export class DocumentController {
         success: true,
         message: indexStatus.runningInBackground
           ? 'Documento creado y vinculado en Dropbox exitosamente. La vectorización continúa en segundo plano.'
-          : 'Documento creado y vinculado en Dropbox exitosamente',
+          : indexStatus.result?.estadoExtraccion === 'REINDEXAR'
+            ? `Documento creado y vinculado en Dropbox exitosamente. ${indexStatus.result.mensajeError ?? 'Vectorización parcial guardada; pulsa Reindexar para completar.'}`
+            : 'Documento creado y vinculado en Dropbox exitosamente',
         data: finalDoc,
         ...(indexStatus.result ? { indexacion: indexStatus.result } : {}),
         ...(indexStatus.runningInBackground ? { indexacionEnProceso: true } : {}),
@@ -978,6 +1044,7 @@ export class DocumentController {
 
   /**
    * PDG-51: Reindexación y vectorización bajo demanda de un documento registrado.
+   * Soporta reanudación incremental cuando un archivo grande alcanza cuota 429 o presupuesto Vercel.
    */
   public reindexDocument = async (
     req: Request,
@@ -989,22 +1056,33 @@ export class DocumentController {
       const userId = req.user?.userId;
       if (!userId) throw new AppError('No autenticado', 401);
 
+      const timeBudgetMs = process.env.VERCEL
+        ? DocumentController.VERCEL_REINDEX_BUDGET_MS
+        : undefined;
+
       const result = await this.syncService.indexDocument(id, {
         userId,
         recordAudit: true,
         trigger: 'REINDEX_MANUAL',
+        timeBudgetMs,
       });
 
       const responseMessage =
         result.estadoExtraccion === 'VECTORIZADO'
           ? `Documento vectorizado correctamente (${result.totalVectores} fragmentos).`
-          : 'El documento no pudo vectorizarse y quedó marcado como DESCONOCIDO.';
+          : result.estadoExtraccion === 'REINDEXAR'
+            ? (result.mensajeError ??
+              `Vectorización parcial guardada (${result.totalVectores}/${result.chunksGenerados} fragmentos). Vuelve a pulsar Reindexar para continuar.`)
+            : 'El documento no pudo vectorizarse y quedó marcado como DESCONOCIDO.';
 
       const responseData: {
         documentoId: string;
-        estadoExtraccion: 'VECTORIZADO' | 'DESCONOCIDO';
+        estadoExtraccion: 'VECTORIZADO' | 'DESCONOCIDO' | 'REINDEXAR';
         totalVectores: number;
         chunksGenerados: number;
+        chunksPendientes?: number;
+        parcial?: boolean;
+        retryAfterSeconds?: number;
         modoEmbedding: 'live' | 'mock';
         mensajeError?: string;
       } = {
@@ -1012,8 +1090,15 @@ export class DocumentController {
         estadoExtraccion: result.estadoExtraccion,
         totalVectores: result.totalVectores,
         chunksGenerados: result.chunksGenerados,
+        ...(result.chunksPendientes !== undefined
+          ? { chunksPendientes: result.chunksPendientes }
+          : {}),
+        ...(result.parcial !== undefined ? { parcial: result.parcial } : {}),
+        ...(result.retryAfterSeconds !== undefined
+          ? { retryAfterSeconds: result.retryAfterSeconds }
+          : {}),
         modoEmbedding: result.modoEmbedding,
-        ...(result.estadoExtraccion === 'DESCONOCIDO' && result.mensajeError
+        ...(result.estadoExtraccion !== 'VECTORIZADO' && result.mensajeError
           ? { mensajeError: result.mensajeError }
           : {}),
       };
