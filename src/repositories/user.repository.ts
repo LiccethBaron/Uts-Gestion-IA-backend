@@ -150,4 +150,39 @@ export class UserRepository {
       },
     });
   }
+
+  /**
+   * PDG-86: Elimina una cuenta previamente desactivada registrando auditoría inmutable
+   * en `logs_user` dentro de una transacción (PostgreSQL aplica ON DELETE SET NULL
+   * sobre los logs históricos del usuario eliminado).
+   */
+  public async deleteInactiveUserWithAudit(
+    id: string,
+    previousSnapshot: Prisma.InputJsonValue,
+    actorUserId: string
+  ): Promise<{ id: string; email: string; nombreCompleto: string }> {
+    return this.prisma.$transaction(async (tx) => {
+      await tx.logUser.create({
+        data: {
+          userId: actorUserId,
+          accion: 'CRUD_USER',
+          entidad: 'USUARIOS',
+          contenidoAnterior: previousSnapshot,
+          contenidoNuevo: {
+            eliminado: true,
+            usuarioIdEliminado: id,
+          },
+        },
+      });
+
+      return tx.usuario.delete({
+        where: { id },
+        select: {
+          id: true,
+          email: true,
+          nombreCompleto: true,
+        },
+      });
+    });
+  }
 }

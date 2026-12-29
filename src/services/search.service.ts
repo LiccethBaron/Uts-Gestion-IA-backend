@@ -19,6 +19,7 @@ import { env } from '../config/env.js';
 import { PIISanitizer } from '../utils/piiSanitizer.js';
 
 const VALID_FORMATS: readonly DocumentFormat[] = ['pdf', 'docx', 'xlsx', 'doc', 'xls'];
+const MAX_LLM_JUSTIFICATIONS_PER_SEARCH = 5;
 
 const normalizeFormat = (rawFormat: string): DocumentFormat => {
   const normalized = rawFormat.trim().toLowerCase() as DocumentFormat;
@@ -172,7 +173,7 @@ export class SearchService {
     const deduplicatedRows = this.deduplicateByBestDocument(repoPage.items);
 
     const data: DocumentSearchResult[] = await Promise.all(
-      deduplicatedRows.map(async (doc) => {
+      deduplicatedRows.map(async (doc, index) => {
         const scoreSemantico = toNumericScore(doc.scoreSemantico);
         const scoreLexico = toNumericScore(doc.scoreLexico);
         const scoreSimilitud = toNumericScore(doc.scoreSimilitud) ?? 0;
@@ -213,6 +214,7 @@ export class SearchService {
           scoreLexico,
           modo: modoCoincidencia,
           similarityThreshold: threshold,
+          allowLlmSynthesis: index < MAX_LLM_JUSTIFICATIONS_PER_SEARCH,
         });
 
         const cumpleUmbral =

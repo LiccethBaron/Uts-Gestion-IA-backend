@@ -113,4 +113,27 @@ export class AuthController {
       next(error);
     }
   };
+
+  /**
+   * CU06 / PDG-86: Eliminación controlada de cuentas administrativas inactivas
+   */
+  public deleteUser = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const actorUserId = req.user?.userId;
+      if (!actorUserId) {
+        throw new AppError('No autenticado', 401);
+      }
+      const { id } = req.params as unknown as UpdateUserParamsDTO;
+      const deleted = await this.authService.deleteUser(id, actorUserId);
+      res.status(200).json({
+        success: true,
+        message: 'Usuario eliminado exitosamente',
+        data: {
+          id: deleted.id,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
 }

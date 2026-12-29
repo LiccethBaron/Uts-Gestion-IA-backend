@@ -3,7 +3,11 @@ import path from 'path';
 import { type PrismaClient } from '@prisma/client';
 import { type DropboxService } from './dropbox.service.js';
 import { type ParserService } from './parser.service.js';
-import { type AIService, type EmbeddingMode } from './ai.service.js';
+import {
+  EmbeddingRateLimitError,
+  type AIService,
+  type EmbeddingMode,
+} from './ai.service.js';
 import {
   type DocumentRepository,
   type DocumentVectorPersistenceChunk,
@@ -11,6 +15,7 @@ import {
 import { type AuditRepository } from '../repositories/audit.repository.js';
 import { TextChunker } from '../utils/textChunker.js';
 import { AppError } from '../utils/appError.js';
+import { PIISanitizer } from '../utils/piiSanitizer.js';
 
 export type IndexDocumentTrigger =
   | 'REINDEX_MANUAL'
@@ -23,13 +28,18 @@ export interface IndexDocumentOptions {
   userId?: string | null;
   recordAudit?: boolean;
   trigger?: IndexDocumentTrigger;
+  timeBudgetMs?: number;
+  forceRestart?: boolean;
 }
 
 export interface IndexDocumentResult {
   documentoId: string;
-  estadoExtraccion: 'VECTORIZADO' | 'DESCONOCIDO';
+  estadoExtraccion: 'VECTORIZADO' | 'DESCONOCIDO' | 'REINDEXAR';
   totalVectores: number;
   chunksGenerados: number;
+  chunksPendientes?: number;
+  parcial?: boolean;
+  retryAfterSeconds?: number;
   modoEmbedding: EmbeddingMode;
   mensajeError?: string;
 }
@@ -134,9 +144,11 @@ export class SyncService {
     documentoId: string;
     userId: string | null;
     trigger: IndexDocumentTrigger;
-    estadoExtraccion: 'VECTORIZADO' | 'DESCONOCIDO';
+    estadoExtraccion: 'VECTORIZADO' | 'DESCONOCIDO' | 'REINDEXAR';
     totalVectores: number;
     chunksGenerados: number;
+    chunksPendientes?: number;
+    retryAfterSeconds?: number;
     modoEmbedding: EmbeddingMode;
     motivoFallo?: string;
     mensajeError?: string;
@@ -153,6 +165,12 @@ export class SyncService {
           estadoExtraccion: params.estadoExtraccion,
           totalVectores: params.totalVectores,
           chunksGenerados: params.chunksGenerados,
+          ...(params.chunksPendientes !== undefined
+            ? { chunksPendientes: params.chunksPendientes }
+            : {}),
+          ...(params.retryAfterSeconds !== undefined
+            ? { retryAfterSeconds: params.retryAfterSeconds }
+            : {}),
           modoEmbedding: params.modoEmbedding,
           ...(params.motivoFallo ? { motivoFallo: params.motivoFallo } : {}),
           ...(params.mensajeError ? { mensajeError: params.mensajeError } : {}),
@@ -173,6 +191,12 @@ export class SyncService {
     documentoId: string,
     options?: IndexDocumentOptions
   ): Promise<IndexDocumentResult> {
+    const startedAt = Date.now();
+    const deadlineMs =
+      typeof options?.timeBudgetMs === 'number' && options.timeBudgetMs > 0
+        ? startedAt + options.timeBudgetMs
+        : undefined;
+
     const doc = await this.documentRepository.findById(documentoId);
     if (!doc) {
       throw new AppError('Documento no encontrado', 404);
@@ -265,38 +289,152 @@ export class SyncService {
       };
     }
 
-    // 3. Enriquecimiento contextual con metadatos oficiales y embeddings asimétricos RETRIEVAL_DOCUMENT
+    // 3. Reanudación inteligente: si el archivo tiene el mismo hashContenido y progreso parcial
+    //    previo en documento_vector, conservar los fragmentos ya guardados y procesar solo los faltantes.
+    const latestReading = doc.documentosLectura?.[0];
+    const sameContentHash = latestReading?.hashContenido === contentHash;
+    const canTryResume =
+      !options?.forceRestart &&
+      sameContentHash &&
+      (latestReading?.estadoExtraccion === 'REINDEXAR' ||
+        latestReading?.estadoExtraccion === 'RECONOCIDO');
+
+    let existingValidIndices = new Set<number>();
+    if (canTryResume) {
+      const existingIndices = await this.documentRepository.getExistingVectorChunkIndices(doc.id);
+      const allWithinBounds = existingIndices.every(
+        (idx) => Number.isInteger(idx) && idx >= 0 && idx < chunks.length
+      );
+      if (allWithinBounds && existingIndices.length > 0 && existingIndices.length < chunks.length) {
+        existingValidIndices = new Set(existingIndices);
+      }
+    }
+
+    const isResuming = existingValidIndices.size > 0;
+    if (!isResuming) {
+      await this.documentRepository.resetDocumentVectorsForReindex(doc.id, contentHash);
+    }
+
+    // 4. Enriquecimiento contextual con metadatos oficiales y embeddings asimétricos RETRIEVAL_DOCUMENT
+    //    con persistencia incremental por micro-lote para nunca perder avance en Vercel Hobby (60 s).
     const contextHeader = buildDocumentContextHeader(doc);
-    const embeddingInputs = contextHeader
-      ? chunks.map((chunkText) => `${contextHeader}\n\n${chunkText}`)
-      : chunks;
+    const pendingItems: Array<{
+      numeroChunk: number;
+      sanitizedText: string;
+      embeddingInput: string;
+    }> = [];
 
-    const embeddings = await this.aiService.generateEmbeddingsBatch(embeddingInputs, {
-      taskType: 'RETRIEVAL_DOCUMENT',
-      title: doc.nombre,
-    });
-    const vectorChunks: DocumentVectorPersistenceChunk[] = chunks.map((chunkText, index) => ({
-      numeroChunk: index,
-      fragmentoTexto: chunkText,
-      embedding: embeddings[index],
-    }));
+    for (let index = 0; index < chunks.length; index++) {
+      if (existingValidIndices.has(index)) {
+        continue;
+      }
+      const chunkText = chunks[index];
+      pendingItems.push({
+        numeroChunk: index,
+        sanitizedText: PIISanitizer.sanitize(chunkText),
+        embeddingInput: contextHeader ? `${contextHeader}\n\n${chunkText}` : chunkText,
+      });
+    }
 
-    // 4. Persistencia atómica en PostgreSQL (reemplazo de vectores + estado VECTORIZADO)
-    const persisted = await this.documentRepository.persistDocumentVectorsWithReadingStatus(
-      doc.id,
-      contentHash,
-      vectorChunks,
-      aiConfig.dimension
-    );
+    let persistedCount = existingValidIndices.size;
+
+    try {
+      await this.aiService.generateEmbeddingsBatch(
+        pendingItems.map((item) => item.embeddingInput),
+        {
+          taskType: 'RETRIEVAL_DOCUMENT',
+          title: doc.nombre,
+          deadlineMs,
+          onBatchCompleted: async (batchStartIndex, batchVectors) => {
+            const batchToPersist: DocumentVectorPersistenceChunk[] = batchVectors.map(
+              (embedding, offset) => {
+                const target = pendingItems[batchStartIndex + offset];
+                return {
+                  numeroChunk: target.numeroChunk,
+                  fragmentoTexto: target.sanitizedText,
+                  embedding,
+                };
+              }
+            );
+
+            const saved = await this.documentRepository.persistDocumentVectorBatch(
+              doc.id,
+              batchToPersist,
+              aiConfig.dimension
+            );
+            persistedCount += saved;
+          },
+        }
+      );
+    } catch (embeddingError: unknown) {
+      if (embeddingError instanceof EmbeddingRateLimitError) {
+        await this.documentRepository.updateDocumentReadingStatus(
+          doc.id,
+          'REINDEXAR',
+          contentHash
+        );
+
+        const chunksPendientes = Math.max(0, chunks.length - persistedCount);
+        const retryAfterSeconds = embeddingError.retryAfterSeconds ?? 45;
+        const partialMessage =
+          persistedCount > 0
+            ? `Vectorización parcial guardada (${persistedCount}/${chunks.length} fragmentos). Límite temporal de Gemini alcanzado; vuelve a pulsar Reindexar en ~${retryAfterSeconds} segundos para continuar donde quedó.`
+            : `Cuota temporal de Gemini alcanzada antes de guardar fragmentos (0/${chunks.length}). Vuelve a pulsar Reindexar en ~${retryAfterSeconds} segundos.`;
+
+        console.warn('[INGEST][REINDEXAR_PARCIAL]', {
+          documentoId: doc.id,
+          persistedCount,
+          totalChunks: chunks.length,
+          chunksPendientes,
+          retryAfterSeconds,
+          resumedFrom: existingValidIndices.size,
+        });
+
+        if (shouldAudit) {
+          await this.recordIndexAudit({
+            documentoId: doc.id,
+            userId: auditUserId,
+            trigger,
+            estadoExtraccion: 'REINDEXAR',
+            totalVectores: persistedCount,
+            chunksGenerados: chunks.length,
+            chunksPendientes,
+            retryAfterSeconds,
+            modoEmbedding,
+            motivoFallo: 'GEMINI_RATE_LIMIT_PARTIAL',
+            mensajeError: partialMessage,
+            metadataExtraccion: extracted.metadata,
+          });
+        }
+
+        return {
+          documentoId: doc.id,
+          estadoExtraccion: 'REINDEXAR',
+          totalVectores: persistedCount,
+          chunksGenerados: chunks.length,
+          chunksPendientes,
+          parcial: true,
+          retryAfterSeconds,
+          modoEmbedding,
+          mensajeError: partialMessage,
+        };
+      }
+
+      throw embeddingError;
+    }
+
+    // 5. Marcar VECTORIZADO al completar 100% de los fragmentos
+    await this.documentRepository.updateDocumentReadingStatus(doc.id, 'VECTORIZADO', contentHash);
 
     if (shouldAudit) {
       await this.recordIndexAudit({
         documentoId: doc.id,
         userId: auditUserId,
         trigger,
-        estadoExtraccion: persisted.estadoExtraccion,
-        totalVectores: persisted.totalVectores,
-        chunksGenerados: vectorChunks.length,
+        estadoExtraccion: 'VECTORIZADO',
+        totalVectores: persistedCount,
+        chunksGenerados: chunks.length,
+        chunksPendientes: 0,
         modoEmbedding,
         metadataExtraccion: extracted.metadata,
       });
@@ -304,9 +442,11 @@ export class SyncService {
 
     return {
       documentoId: doc.id,
-      estadoExtraccion: persisted.estadoExtraccion,
-      totalVectores: persisted.totalVectores,
-      chunksGenerados: vectorChunks.length,
+      estadoExtraccion: 'VECTORIZADO',
+      totalVectores: persistedCount,
+      chunksGenerados: chunks.length,
+      chunksPendientes: 0,
+      parcial: false,
       modoEmbedding,
     };
   }

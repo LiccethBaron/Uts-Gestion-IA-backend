@@ -371,4 +371,50 @@ export class AuthService {
 
     return view;
   }
+
+  /**
+   * CU06 / PDG-86: Eliminación definitiva controlada de cuentas previamente inactivas.
+   * Exclusivo para rol ADMINISTRADOR; impide auto-eliminación y conserva la auditoría en logs_user.
+   */
+  public async deleteUser(
+    targetUserId: string,
+    actorUserId: string
+  ): Promise<{ id: string; email: string; nombreCompleto: string }> {
+    if (actorUserId === targetUserId) {
+      throw new AppError('No puedes eliminar tu propia cuenta de usuario', 400);
+    }
+
+    const existing = await this.userRepository.findByIdWithRole(targetUserId);
+    if (!existing) {
+      throw new AppError('Usuario no encontrado', 404);
+    }
+
+    if (existing.estadoActivo) {
+      throw new AppError(
+        'Solo se pueden eliminar cuentas que ya se encuentren inactivas. Desactiva primero el usuario antes de eliminarlo.',
+        400
+      );
+    }
+
+    const remainingActiveAdmins = await this.userRepository.countActiveAdmins(targetUserId);
+    if (remainingActiveAdmins < 1) {
+      throw new AppError(
+        'Operación bloqueada: el sistema debe mantener al menos un administrador activo',
+        400
+      );
+    }
+
+    return this.userRepository.deleteInactiveUserWithAudit(
+      targetUserId,
+      {
+        id: existing.id,
+        nombreCompleto: existing.nombreCompleto,
+        email: existing.email,
+        rolId: existing.rolId,
+        rol: existing.rol.nombre,
+        estadoActivo: existing.estadoActivo,
+      },
+      actorUserId
+    );
+  }
 }
