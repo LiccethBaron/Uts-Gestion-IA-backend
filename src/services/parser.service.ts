@@ -1,3 +1,5 @@
+import { ensurePdfServerlessPolyfills, ensurePdfWorkerLoaded } from '../utils/pdfPolyfills.js';
+
 export type ExtractionFailureReason =
   | 'EMPTY_FILE'
   | 'UNSUPPORTED_FORMAT'
@@ -320,14 +322,25 @@ export class ParserService {
   }
 
   private async parsePdf(buffer: Buffer): Promise<{ text: string; metadata: Record<string, string> }> {
-    // Carga diferida para evitar inicializar pdfjs-dist / @napi-rs/canvas en el arranque serverless
+    // 1. Garantiza polyfills (DOMMatrix, Path2D, ImageData, navigator) y precarga pdf.worker en entornos serverless (Vercel Linux sin @napi-rs/canvas)
+    ensurePdfServerlessPolyfills();
+    const workerUrl = await ensurePdfWorkerLoaded();
+
+    // 2. Carga diferida para evitar inicializar pdfjs-dist en el arranque serverless
     const { PDFParse, VerbosityLevel } = await import('pdf-parse');
+    if (workerUrl) {
+      PDFParse.setWorker(workerUrl);
+    }
 
     // Copia defensiva a Uint8Array para evitar transferir/mutar el Buffer original del llamador
     const dataCopy = Uint8Array.from(buffer);
     const parser = new PDFParse({
       data: dataCopy,
       verbosity: VerbosityLevel.ERRORS,
+      isOffscreenCanvasSupported: false,
+      isImageDecoderSupported: false,
+      disableFontFace: true,
+      useSystemFonts: false,
     });
 
     try {
